@@ -1,0 +1,15 @@
+# Full flash backups of each camera: they hold its MAC, device id and cloud keys. Never in git.
+# Copias completas de la flash de cada cámara: llevan su MAC, su id y sus claves de la nube. Nunca en git.
+copias/
+*.bin
+build/
+output/
+
+# Ready-to-copy microSD contents (third-party binary) / Contenido listo para la microSD (binario de terceros)
+sd-*/
+
+# Internal error catalogue (local only) / Catálogo interno de errores (solo local)
+burburito.json
+burburito.lock.json
+# Private research notes / Notas de investigación privadas
+docs/privado/
