@@ -15,55 +15,11 @@ REPO=$(cd "$(dirname "$0")/.." && pwd)
 FILES=$REPO/paquetes/burbumara/files
 BASE=$(mktemp -d "${TMPDIR:-/tmp}/burbumara-banco-conf.XXXXXX")
 trap 'rm -r -- "${BASE:?}"' EXIT
-fails=0
-
-# A fake root: bin/ with busybox applets + jct, and the scripts patched to
-# use paths inside the root.
-mkroot() {
-	R=$BASE/$1; mkdir -p "$R/bin" "$R/etc/modules.d" "$R/etc/default" "$R/sd" "$R/proc"
-	# The applets link to a COPY of busybox inside the root: writing through
-	# one of those links must never reach the system's busybox (10-12: the
-	# logger stand-in, written over its applet link, overwrote /bin/busybox).
-	cp "$BB" "$R/bin/busybox"
-	for a in $("$BB" --list); do [ "$a" = busybox ] || ln -s busybox "$R/bin/$a"; done
-	# Stand-ins replace applet links: remove the link, then write a new file.
-	rm -f "$R/bin/jct" "$R/bin/wlan" "$R/bin/logger"
-	cp "$JCT" "$R/bin/jct"
-	# wlan stand-in: records what it was asked, rejects short WPA passwords.
-	cat >"$R/bin/wlan" <<-'EOF'
-	#!/bin/sh
-	[ "$1" = configure ] || exit 2
-	[ ${#3} -ge 8 ] || exit 1
-	printf '%s\n%s\n' "$2" "$3" >"$ROOT/etc/wlan.called"
-	EOF
-	printf '#!/bin/sh\necho "$*" >>"$ROOT/log"\n' >"$R/bin/logger"
-	chmod +x "$R/bin/wlan" "$R/bin/logger"
-	# Both scripts run under the root's busybox ash, like on the camera.
-	sed -e "1s|^#!/bin/sh|#!$R/bin/sh|" -e "s|/etc/|$R/etc/|g" \
-		"$FILES/burbumara-conf" >"$R/bin/burbumara-conf"
-	sed -e "1s|^#!/bin/sh|#!$R/bin/sh|" \
-		-e "s|SD=/mnt/mmcblk0p1|SD=$R/sd|" -e "s|/proc/mounts|$R/proc/mounts|g" \
-		-e 's|echo -c [0-9]* -e |echo |; s|echo -c [0-9]* |echo |' \
-		"$FILES/S10burbumara" >"$R/bin/S10burbumara"
-	chmod +x "$R/bin/burbumara-conf" "$R/bin/S10burbumara"
-
-	echo '{}' >"$R/etc/thingino.json"
-	echo "/dev/mmcblk0p1 $R/sd vfat rw 0 0" >"$R/proc/mounts"
-}
-run() { # run <root> <cmd...>: busybox ash, only the root's bin on PATH
-	R=$1; shift
-	# Output kept in $R/out: this busybox may run its own logger applet
-	# instead of the stand-in, so the messages are checked on stderr.
-	env -i ROOT="$R" PATH="$R/bin" "$R/bin/sh" -c "$*" >>"$R/out" 2>&1
-}
-check() { # check <name> <condition (bash)>
-	if eval "$2"; then echo "OK    $1"; else echo "FAIL  $1"; fails=$((fails + 1)); fi
-}
-j() { "$JCT" "$1" get "$2" 2>/dev/null; }
+. "$REPO/herramientas/raiz-falsa.sh"
 
 # 1. Full file, Windows line endings and quotes; then the card is redacted.
 mkroot full; R=$BASE/full
-printf 'WIFI_SSID="Mi red con espacios"\r\nWIFI_PASS=una clave=con igual\r\nCOUNTRY=es\r\nHOSTNAME=cam-door\r\nTZ=Europe/Madrid\r\nNTP=a.example,b.example\r\nRTSP_USER=frigate\r\nRTSP_PASS=secreto123\r\nMAINS_HZ=50\r\nCODEC_CH0=H264\r\nDETECT_RES=1280x720\r\nIR_MODE=off\r\nMQTT_HOST=10.0.0.2\r\nMQTT_PASS=mqttpass\r\n' >"$R/sd/burbumara.conf"
+printf 'WIFI_SSID="Mi red con espacios"\r\nWIFI_PASS=una clave=con igual\r\nCOUNTRY=es\r\nHOSTNAME=cam-door\r\nTZ=Europe/Madrid\r\nNTP=a.example,b.example\r\nRTSP_USER=frigate\r\nRTSP_PASS=secreto123\r\nMAINS_HZ=50\r\nCODEC_CH0=H264\r\nDETECT_RES=1280x720\r\nIR_LEDS=off\r\nMQTT_HOST=10.0.0.2\r\nMQTT_PASS=mqttpass\r\n' >"$R/sd/burbumara.conf"
 run "$R" S10burbumara start
 check "full: wifi ssid with spaces"      '[ "$(sed -n 1p "$R/etc/wlan.called")" = "Mi red con espacios" ]'
 check "full: wifi pass with ="           '[ "$(sed -n 2p "$R/etc/wlan.called")" = "una clave=con igual" ]'
@@ -106,7 +62,7 @@ check "min: random pass made only once"  '[ "$(j "$R/etc/prudynt.user.json" rtsp
 
 # 5. Bad values are refused, one by one; good ones in the same file still apply.
 mkroot bad; R=$BASE/bad
-printf 'WIFI_SSID=casa\nWIFI_PASS=corta\nCOUNTRY=ESP\nHOSTNAME=mal nombre\nMAINS_HZ=55\nCODEC_CH0=mjpeg\nDETECT_RES=800x600\nIR_MODE=maybe\nTZ=Europe/Paris\n' >"$R/sd/burbumara.conf"
+printf 'WIFI_SSID=casa\nWIFI_PASS=corta\nCOUNTRY=ESP\nHOSTNAME=mal nombre\nMAINS_HZ=55\nCODEC_CH0=mjpeg\nDETECT_RES=800x600\nIR_LEDS=maybe\nTZ=Europe/Paris\n' >"$R/sd/burbumara.conf"
 run "$R" S10burbumara start
 check "bad: short WPA password logged"   'grep -q "E-wifi" "$R/out"'
 check "bad: 3-letter country refused"    '! grep -q COUNTRY "$R/etc/burbumara.conf"'
@@ -125,5 +81,45 @@ printf 'HOSTNAME=$(touch %s/pwned)\nTZ=`touch %s/pwned2`\n' "$R" "$R" >"$R/sd/bu
 run "$R" S10burbumara start
 check "inject: nothing executed"         '[ ! -e "$R/pwned" ] && [ ! -e "$R/pwned2" ]'
 
+# 8. Home Assistant: "set" changes one setting now; "state" reads them back.
+mkroot set; R=$BASE/set
+st() { env -i ROOT="$R" PATH="$R/bin" "$R/bin/sh" -c "burbumara-conf state" 2>/dev/null | grep "^$1=" | cut -d= -f2; }
+rc() { env -i ROOT="$R" PATH="$R/bin" "$R/bin/sh" -c "burbumara-conf set $1 '$2'" >>"$R/out" 2>&1; echo $?; }
+check "state: defaults from the image"   '[ "$(st DETECT_RES)" = 640x360 ] && [ "$(st CODEC_CH0)" = h265 ] && [ "$(st STANDBY)" = 0 ] && [ "$(st DAYNIGHT)" = auto ] && [ "$(st IR_LEDS)" = on ] && [ "$(st MIC_VOL)" = 80 ]'
+check "set: mic volume accepted (0)"     '[ "$(rc MIC_VOL 50)" = 0 ]'
+check "set: mic volume kept and shown"   '[ "$(j "$R/etc/prudynt.user.json" audio.mic_vol)" = 50 ] && [ "$(st MIC_VOL)" = 50 ]'
+check "set: mic volume sent live"        'grep -q "^prudyntctl json {\"audio\":{\"mic_vol\":50}}$" "$R/calls"'
+check "set: volume 500 refused (1)"      '[ "$(rc MIC_VOL 500)" = 1 ] && [ "$(st MIC_VOL)" = 50 ]'
+check "set: command in value refused"    '[ "$(rc MIC_VOL "\$(touch $R/pwned3)")" = 1 ] && [ ! -e "$R/pwned3" ]'
+check "set: WiFi not settable (2)"       '[ "$(rc WIFI_PASS x)" = 2 ] && [ "$(rc MQTT_HOST x)" = 2 ]'
+check "set: speaker off, live"           '[ "$(rc SPEAKER OFF)" = 0 ] && [ "$(st SPEAKER)" = off ] && grep -q "spk_enabled\":false" "$R/calls"'
+check "set: flip on"                     '[ "$(rc FLIP ON)" = 0 ] && [ "$(st FLIP)" = on ] && [ "$(j "$R/etc/prudynt.user.json" image.hflip)" = true ]'
+check "set: mains 60 Hz"                 '[ "$(rc MAINS_HZ 60)" = 0 ] && [ "$(st MAINS_HZ)" = 60 ]'
+: >"$R/calls"
+check "set: night forced"                '[ "$(rc DAYNIGHT night)" = 0 ] && [ "$(st DAYNIGHT)" = night ] && grep -q "^daynight night$" "$R/calls"'
+check "set: back to auto"                '[ "$(rc DAYNIGHT auto)" = 0 ] && [ "$(st DAYNIGHT)" = auto ]'
+echo night >"$R/mode"; sed -i "s|MODE_FILE=.*|MODE_FILE=$R/mode|" "$R/bin/burbumara-conf"; : >"$R/calls"
+check "set: IR off at night: LEDs off"   '[ "$(rc IR_LEDS off)" = 0 ] && [ "$(st IR_LEDS)" = off ] && grep -q "^light ir850 off$" "$R/calls"'
+: >"$R/calls"
+check "set: codec restarts the video"    '[ "$(rc CODEC_CH0 h264)" = 0 ] && [ "$(st CODEC_CH0)" = h264 ] && grep -q "^S31prudynt restart$" "$R/calls"'
+: >"$R/calls"
+check "standby on: stops video and IR"   '[ "$(rc STANDBY ON)" = 0 ] && [ -e "$R/run/burbumara/standby" ] && grep -q "^S31prudynt stop$" "$R/calls" && grep -q "^S10daynightd stop$" "$R/calls" && grep -q "^light ir850 off$" "$R/calls" && [ "$(st STANDBY)" = 1 ]'
+: >"$R/calls"
+check "standby: changes kept, not live"  '[ "$(rc DETECT_RES 1280x720)" = 0 ] && [ "$(st DETECT_RES)" = 1280x720 ] && [ ! -s "$R/calls" ]'
+rm -f "$R/run/burbumara/standby"; run "$R" burbumara-conf early
+check "standby: survives a power cut"    '[ -e "$R/run/burbumara/standby" ]'
+check "standby off: starts both"         '[ "$(rc STANDBY OFF)" = 0 ] && [ ! -e "$R/run/burbumara/standby" ] && grep -q "^S31prudynt start$" "$R/calls" && grep -q "^S10daynightd start$" "$R/calls"'
+run "$R" burbumara-conf early
+check "standby off: stays off at boot"   '[ ! -e "$R/run/burbumara/standby" ]'
+
+
+# 9. WIFI_MAC: the factory address is kept; bad ones are refused.
+mkroot mac; R=$BASE/mac
+echo '{"wlan":{"mac":"02:11:22:33:44:55"}}' >"$R/etc/thingino.json"
+printf 'WIFI_MAC=E4-AA-EC-12-34-56\n' >"$R/sd/burbumara.conf"; run "$R" S10burbumara start
+check "mac: factory address set"         '[ "$(j "$R/etc/thingino.json" wlan.mac)" = e4:aa:ec:12:34:56 ]'
+printf 'WIFI_MAC=E5:AA:EC:12:34:56\n' >"$R/sd/burbumara.conf"; run "$R" S10burbumara start
+check "mac: multicast refused"           '[ "$(j "$R/etc/thingino.json" wlan.mac)" = e4:aa:ec:12:34:56 ] && grep -q "E-ajuste: WIFI_MAC" "$R/out"'
+check "mac: not settable from HA"        '[ "$(env -i ROOT="$R" PATH="$R/bin" "$R/bin/sh" -c "burbumara-conf set WIFI_MAC e4:aa:ec:00:00:01" >/dev/null 2>&1; echo $?)" = 2 ]'
 echo "---"; [ $fails = 0 ] && echo "ALL OK" || echo "$fails FAILED"
 [ $fails = 0 ]

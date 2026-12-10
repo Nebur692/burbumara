@@ -9,6 +9,7 @@
 #     the video;
 #   - 3 video restarts within 10 min: reboot the camera, at most 3 times in
 #     6 h (the brake); past that, keep restarting the video every 5 min.
+#   - a new prudynt process at night: put its ISP back in night mode.
 #   - standby (/run/burbumara/standby) or the WiFi setup portal: do nothing.
 #
 # BurbuMara (c) Nebur692 - GPL-2.0
@@ -22,8 +23,9 @@ RESTARTS_TO_REBOOT=3
 REBOOTS_MAX=3           # per 6 h
 REBOOT_LOG=/etc/burbumara-vigia.reboots
 QUIET_AFTER=21600       # 6 h of uptime: the reboot brake starts over
-BRAKED_RETRY=300        # with the brake on, retry the video every 5 min
+BRAKED_RETRY=${VIGIA_BRAKED_RETRY:-300} # with the brake on, retry the video every 5 min
 STATE=/run/burbumara
+MODE_FILE=/run/thingino/daynight_mode
 
 log() { logger -t "$TAG" "$*"; }
 uptime_s() { cut -d. -f1 /proc/uptime; }
@@ -48,7 +50,7 @@ reboots_used() {
 
 mkdir -p "$STATE"
 : >"$STATE/restarts"
-s0=0; s1=0; dead=0; last_braked=0
+s0=0; s1=0; dead=0; last_braked=0; synced_pid=""
 
 while true; do
 	sleep "$INTERVAL"
@@ -66,6 +68,16 @@ while true; do
 	else
 		dead=0
 		m=$(prudyntctl metrics 2>/dev/null)
+		# A new prudynt (boot, restart) starts its ISP in day mode, and
+		# Thingino re-syncs it over prudynt's HTTP API, which BurbuMara turns
+		# off. So: once a new prudynt answers, at night, say night again.
+		pid=$(pidof prudynt)
+		if [ "$pid" != "$synced_pid" ] && [ -n "$m" ]; then
+			if [ "$(cat "$MODE_FILE" 2>/dev/null)" = night ]; then
+				daynight night >/dev/null 2>&1 && log "new video process at night: night mode set again"
+			fi
+			synced_pid=$pid
+		fi
 		for c in 0 1; do
 			act=$(echo "$m" | sed -n "s/^burbumara_stream_active{stream=\"$c\"} //p")
 			age=$(echo "$m" | sed -n "s/^burbumara_stream_age_ms{stream=\"$c\"} //p")

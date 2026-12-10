@@ -1,0 +1,157 @@
+#!/bin/bash
+# Test bench for burbumara-agente, end to end, the way Home Assistant uses it.
+#
+#   herramientas/banco-agente.sh <busybox> <jct>
+#
+# Builds the agent for this machine with every path moved into a throw-away
+# camera root, starts a real mosquitto broker on localhost, and drives the
+# agent through MQTT like Home Assistant does. Settings go through the REAL
+# burbumara-conf (under busybox ash, as on the camera); the streamer, the
+# updater and the reboot are stand-ins that only write down that they ran.
+# Needs gcc, mosquitto, mosquitto_sub/pub, curl and python3.
+# Prints OK/FAIL per case and exits 1 if any case fails.
+#
+# BurbuMara (c) Nebur692 - GPL-2.0
+set -u
+BB=${1:?busybox binary}; JCT=${2:?jct binary}
+REPO=$(cd "$(dirname "$0")/.." && pwd)
+FILES=$REPO/paquetes/burbumara/files
+SRC=$REPO/paquetes/burbumara/src/burbumara-agente.c
+for t in gcc mosquitto mosquitto_sub mosquitto_pub curl python3; do
+	command -v $t >/dev/null || { echo "missing: $t"; exit 2; }
+done
+BASE=$(mktemp -d "${TMPDIR:-/tmp}/burbumara-banco-agente.XXXXXX")
+PORT=$((20000 + $$ % 20000))
+PIDS=""
+cleanup() { for p in $PIDS; do kill "$p" 2>/dev/null; done; wait 2>/dev/null; rm -r -- "${BASE:?}"; }
+trap cleanup EXIT
+. "$REPO/herramientas/raiz-falsa.sh"
+
+broker() {
+	mosquitto -p $PORT >"$BASE/broker.log" 2>&1 &
+	BROKER=$!; PIDS="$PIDS $BROKER"
+	for _ in $(seq 50); do mosquitto_sub -p $PORT -t x -W 1 -C 1 >/dev/null 2>&1; [ $? = 27 ] && return; sleep 0.1; done
+}
+get() { mosquitto_sub -p $PORT -t "$1" -C 1 -W 3 2>/dev/null; } # retained value
+put() { mosquitto_pub -p $PORT -t "$1" -m "$2"; }
+field() { get "$1" | python3 -c "import sys,json; v=json.load(sys.stdin).get('$2'); print('' if v is None else v)" 2>/dev/null; }
+until_() { # until_ <seconds> <condition>: a condition, never a fixed wait
+	for _ in $(seq $(($1 * 10))); do eval "$2" && return 0; sleep 0.1; done; return 1
+}
+
+# A camera root with the agent built for it. $1 = name, $2 = extra conf lines.
+camera() {
+	mkroot "$1"; R=$BASE/$1
+	mkdir -p "$R/run/burbumara" "$R/run/thingino" "$R/usr"
+	printf 'MQTT_HOST=127.0.0.1\nMQTT_PORT=%s\n%s' "$PORT" "$2" >"$R/etc/burbumara.conf"
+	echo 0.1.0 >"$R/version"
+	printf 'IMAGE_NAME="Test camera (T31N)"\n' >"$R/os-release"
+	echo day >"$R/run/thingino/daynight_mode"
+	printf '{"tag_name": "v0.2.0", "name": "BurbuMara 0.2.0"}' >"$R/latest.json"
+	printf '#!/bin/sh\nexec env -i ROOT=%s PATH=%s/bin %s/bin/sh %s/bin/burbumara-conf "$@"\n' \
+		"$R" "$R" "$R" "$R" >"$R/conf-tool"
+	printf '#!/bin/sh\necho "ota $*" >>%s/calls\nsleep 2\nexit 1\n' "$R" >"$R/ota"
+	printf '#!/bin/sh\necho reboot >>%s/calls\n' "$R" >"$R/reboot"
+	chmod +x "$R/conf-tool" "$R/ota" "$R/reboot"
+	gcc -Os -Wall -Wextra -Werror -Wformat-truncation=2 -o "$R/agente" "$SRC" \
+		-DCONF_FILE="\"$R/etc/burbumara.conf\"" -DVERSION_FILE="\"$R/version\"" \
+		-DOS_RELEASE="\"$R/os-release\"" -DCONF_TOOL="\"$R/conf-tool\"" -DOTA_TOOL="\"$R/ota\"" \
+		-DPRUDYNT_SOCK="\"$R/prudynt.sock\"" -DRUN_DIR="\"$R/run/burbumara\"" \
+		-DMODE_FILE="\"$R/run/thingino/daynight_mode\"" -DWIFI_IF='"lo"' \
+		-DLATEST_URL="\"file://$R/latest.json\"" -DREBOOT_CMD="\"$R/reboot\"" -DFIRST_CHECK=1 \
+		|| { echo "FAIL  build (gcc -Wall -Wextra -Werror)"; exit 1; }
+}
+agent() { "$R/agente" & AGENT=$!; PIDS="$PIDS $AGENT"; }
+
+ID=burbumara_000000          # the MAC of "lo" is all zeros
+T=burbumara/$ID
+DISC=homeassistant/device/$ID/config
+
+broker
+camera en ""
+check "build: no warnings with -Werror"  '[ -x "$R/agente" ]'
+agent
+
+# 1. Announcement.
+check "online after connecting"         'until_ 10 "[ \"\$(get $T/availability)\" = online ]"'
+get $DISC >"$BASE/disc.json"
+check "discovery is valid JSON"         'python3 -c "import json; json.load(open(\"$BASE/disc.json\"))"'
+n=$(python3 -c "import json; print(len(json.load(open('$BASE/disc.json'))['cmps']))" 2>/dev/null)
+check "discovery: 21 entities"           '[ "$n" = 21 ]'
+check "discovery: English names"        'grep -q "\"Camera\"" "$BASE/disc.json" && grep -q "\"Day/night\"" "$BASE/disc.json"'
+check "discovery: model and version"    'grep -q "Test camera (T31N)" "$BASE/disc.json" && grep -q "\"sw\":\"0.1.0\"" "$BASE/disc.json"'
+check "discovery: no password in it"    '! grep -qi "pass" "$BASE/disc.json"'
+
+# 2. State, from the real burbumara-conf and the image's prudynt.json.
+check "state: camera ON"                '[ "$(field $T/state camera)" = ON ]'
+check "state: day/night Auto"           '[ "$(field $T/state daynight)" = Auto ]'
+check "state: codec H.265, 640x360"     '[ "$(field $T/state codec)" = H.265 ] && [ "$(field $T/state detect)" = 640x360 ]'
+check "state: mic volume 80"            '[ "$(field $T/state mic_vol)" = 80 ]'
+check "sensors: memory and mode"        '[ -n "$(field $T/sensors memory)" ] && [ "$(field $T/sensors mode)" = Day ]'
+
+# 3. Commands, as Home Assistant sends them.
+put $T/set/mic_vol 55.0
+check "number: mic volume 55"           'until_ 10 "[ \"\$(field $T/state mic_vol)\" = 55 ]"'
+check "number: kept in prudynt.user"    '[ "$(j "$R/etc/prudynt.user.json" audio.mic_vol)" = 55 ]'
+put $T/set/mic_vol 500; put $T/set/mic_vol abc; sleep 1
+check "number: out of range ignored"    '[ "$(field $T/state mic_vol)" = 55 ]'
+put $T/set/daynight Night
+check "select: night"                   'until_ 10 "[ \"\$(field $T/state daynight)\" = Night ]"'
+check "select: daynight forced"         'grep -q "^daynight night$" "$R/calls"'
+put $T/set/daynight Foo; sleep 1
+check "select: unknown option ignored"  '[ "$(field $T/state daynight)" = Night ]'
+put $T/set/flip ON
+check "switch: flip ON"                 'until_ 10 "[ \"\$(field $T/state flip)\" = ON ]"'
+put $T/set/nothing ON; put $T/set/flip maybe; sleep 1
+check "unknown entity / payload ignored" '[ "$(field $T/state flip)" = ON ]'
+
+# 4. The Camera switch: standby.
+: >"$R/calls"
+put $T/set/camera OFF
+check "camera OFF: state"               'until_ 10 "[ \"\$(field $T/state camera)\" = OFF ]"'
+check "camera OFF: video stopped"       'grep -q "^S31prudynt stop$" "$R/calls" && [ -e "$R/run/burbumara/standby" ]'
+check "camera OFF: mode Standby"        'until_ 10 "[ \"\$(field $T/sensors mode)\" = Standby ]"'
+put $T/set/camera ON
+check "camera ON: video started"        'until_ 10 "grep -q \"^S31prudynt start$\" \"$R/calls\"" && [ ! -e "$R/run/burbumara/standby" ]'
+
+# 5. Firmware update and restart.
+check "update: latest 0.2.0"            'until_ 10 "[ \"\$(field $T/update latest_version)\" = 0.2.0 ]" && [ "$(field $T/update installed_version)" = 0.1.0 ]'
+put $T/cmd/update install
+check "update: installer started"       'until_ 5 "grep -q \"^ota install$\" \"$R/calls\""'
+check "update: in progress shown"       '[ "$(field $T/update in_progress)" = True ]'
+check "update: failed one clears"       'until_ 10 "[ \"\$(field $T/update in_progress)\" = False ]"'
+put $T/cmd/restart PRESS
+check "restart: reboot asked"           'until_ 5 "grep -q \"^reboot$\" \"$R/calls\""'
+
+# 6. Home Assistant restarts: everything is sent again.
+mosquitto_pub -p $PORT -t $DISC -r -n
+put homeassistant/status online
+check "HA online: discovery again"      'until_ 10 "[ -n \"\$(get $DISC)\" ]"'
+
+# 7. The broker goes away and comes back.
+kill $BROKER; wait $BROKER 2>/dev/null; broker
+check "broker back: online again"       'until_ 30 "[ \"\$(get $T/availability)\" = online ]"'
+
+# 8. The agent dies: the broker tells Home Assistant (last will).
+kill -9 $AGENT; wait $AGENT 2>/dev/null
+check "agent gone: offline (will)"      'until_ 120 "[ \"\$(get $T/availability)\" = offline ]"'
+
+# 9. Spanish names; commands use the Spanish options.
+mosquitto_pub -p $PORT -t $DISC -r -n
+camera es "LANGUAGE=es
+"
+agent
+check "es: online"                      'until_ 10 "[ \"\$(get $T/availability)\" = online ]"'
+check "es: names in Spanish"            'until_ 5 "get $DISC | grep -q Cámara"'
+put $T/set/daynight Noche
+check "es: select by Spanish option"    'until_ 10 "[ \"\$(field $T/state daynight)\" = Noche ]"'
+rss=$(awk '/VmRSS/ {print $2}' /proc/$AGENT/status)
+echo "      (agent resident memory here: ${rss} kB)"
+
+# 10. No MQTT_HOST: the agent exits on its own, quietly.
+camera nomqtt ""; sed -i '/MQTT_HOST/d' "$R/etc/burbumara.conf"
+"$R/agente"; rc=$?
+check "no MQTT_HOST: exits 0"           '[ $rc = 0 ]'
+
+echo "---"; [ $fails = 0 ] && echo "ALL OK" || echo "$fails FAILED"
+[ $fails = 0 ]

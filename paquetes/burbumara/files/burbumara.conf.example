@@ -16,6 +16,10 @@ WIFI_PASS=
 # Two-letter country code (ES, FR, DE, US...). Sets the allowed WiFi channels.
 # Without it the driver uses its conservative worldwide plan.
 #COUNTRY=
+# The camera's own MAC address, from its label (e.g. E4:AA:EC:12:34:56).
+# Set it to keep the address your router knows (DHCP reservations); without
+# it the firmware makes up a fixed one from the chip's serial number.
+#WIFI_MAC=
 
 # --- Network and time ---
 #HOSTNAME=burbumara-door
@@ -38,12 +42,27 @@ WIFI_PASS=
 #CODEC_CH0=h265
 # Detection stream /ch1 size: 640x360 (default) or 1280x720.
 #DETECT_RES=640x360
-# Infrared: auto (default), off (e.g. behind a window: IR reflects on glass),
-# or on (always night mode).
-#IR_MODE=auto
+# Upside-down mounting: on rotates the picture 180 degrees.
+#FLIP=off
+
+# --- Night ---
+# Day/night: auto (default, light sensor), day or night (always).
+#DAYNIGHT=auto
+# Infrared LEDs: on (default) or off (e.g. behind a window: IR bounces off glass).
+#IR_LEDS=on
+
+# --- Audio (Frigate two-way talk uses the speaker) ---
+#MIC=on
+#MIC_VOL=80
+#SPEAKER=on
+#SPK_VOL=60
 
 # --- Home Assistant (MQTT) ---
+# Every setting above also appears in Home Assistant, plus a "Camera" switch
+# (standby: no video, no infrared, no microphone) and firmware updates.
 #MQTT_HOST=
 #MQTT_PORT=1883
 #MQTT_USER=
 #MQTT_PASS=
+# Entity names: en (default) or es.
+#LANGUAGE=en

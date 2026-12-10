@@ -1,27 +1,38 @@
 #!/bin/sh
-# BurbuMara settings.
+# BurbuMara settings: the ONE place that checks and applies every setting.
 #
-#   burbumara-conf apply <file>   apply a burbumara.conf (first boot, from the SD card)
-#   burbumara-conf early          before the kernel modules load: WiFi country
-#   burbumara-conf rtsp-default   make sure RTSP never keeps a well-known password
-#   burbumara-conf get <KEY>      print one saved setting
+#   burbumara-conf apply <file>     apply a burbumara.conf (first boot, from the SD card)
+#   burbumara-conf set <KEY> <VAL>  change one setting now and keep it (Home Assistant)
+#   burbumara-conf state            print every live setting as KEY=VALUE
+#   burbumara-conf early            before the kernel modules load: WiFi country, standby
+#   burbumara-conf rtsp-default     make sure RTSP never keeps a well-known password
+#   burbumara-conf get <KEY>        print one value saved in /etc/burbumara.conf
 #
-# Saved settings live in /etc/burbumara.conf (writable data partition, kept by
-# updates). Secrets never go there except MQTT_PASS (file mode 600); the WiFi
-# password goes to wpa_supplicant and the RTSP one to prudynt's user layer.
+# Where each setting lives (so there is a single truth for each one):
+#   video and audio  -> /etc/prudynt.user.json (prudynt's user layer)
+#   day/night and IR -> /etc/thingino.json (daynightd)
+#   the rest         -> /etc/burbumara.conf (mode 600: holds MQTT_PASS)
+# All of them are in the data partition and are kept by updates.
 #
 # BurbuMara (c) Nebur692 - GPL-2.0
 
 export LC_ALL=C
 SAVED=/etc/burbumara.conf
 PRUDYNT_USER=/etc/prudynt.user.json
+PRUDYNT_BASE=/etc/prudynt.json
 THINGINO_JSON=/etc/thingino.json
+RUN=/run/burbumara
+DAYNIGHTD_PID=/run/daynightd.pid
+MODE_FILE=/run/thingino/daynight_mode
 # WiFi driver of this camera (RTL8189FTV). Country option file for modprobe.
 WIFI_MODULE=8189fs
 WIFI_OPTIONS=/etc/modprobe.d/burbumara-wifi.conf
 TAG=burbumara
+# The settings Home Assistant may change with "set".
+SETTABLE=" STANDBY DAYNIGHT IR_LEDS FLIP MAINS_HZ CODEC_CH0 DETECT_RES MIC MIC_VOL SPEAKER SPK_VOL "
 
 log() { logger -t "$TAG" "$*"; echo "$TAG: $*" >&2; }
+bad() { log "E-ajuste: $*: ignored"; return 1; }
 
 # Value of KEY from a KEY=VALUE file. No eval: the file is data, never code.
 # Strips a Windows CR and one pair of surrounding double quotes.
@@ -30,7 +41,7 @@ val() {
 		sed 's/^[[:space:]]*//; s/[[:space:]]*$//; s/^"\(.*\)"$/\1/'
 }
 
-# Save one non-secret setting (replace the line or add it).
+# Save one setting in /etc/burbumara.conf (replace the line or add it).
 save() {
 	[ -f "$SAVED" ] || { : >"$SAVED"; chmod 600 "$SAVED"; }
 	grep -v "^$1=" "$SAVED" >"$SAVED.tmp"
@@ -43,18 +54,127 @@ json_user() { # prudynt user layer: key value
 	[ -s "$PRUDYNT_USER" ] || echo '{}' >"$PRUDYNT_USER"
 	jct "$PRUDYNT_USER" set "$1" "$2" >/dev/null 2>&1 || log "E-ajuste: could not set $1"
 }
+json_th() { # daynightd settings: key value
+	jct "$THINGINO_JSON" set "$1" "$2" >/dev/null 2>&1 || log "E-ajuste: could not set $1"
+}
+# Live value of a prudynt setting: the user layer wins over the image's file.
+eff() {
+	v=$(jct "$PRUDYNT_USER" get "$1" 2>/dev/null)
+	[ -n "$v" ] || v=$(jct "$PRUDYNT_BASE" get "$1" 2>/dev/null)
+	echo "$v" | tr -d '"'
+}
+th() { jct "$THINGINO_JSON" get "$1" 2>/dev/null | tr -d '"'; }
 
-random_pass() {
-	tr -dc 'A-Za-z0-9' </dev/urandom 2>/dev/null | head -c 16
+standby() { [ -e "$RUN/standby" ]; }
+svc() { [ -x "/etc/init.d/$1" ] && "/etc/init.d/$1" "$2" >/dev/null 2>&1; }
+# Tell the running streamer at once (nothing to do while it is stopped).
+live() { standby || ! command -v prudyntctl >/dev/null || prudyntctl json "$1" >/dev/null 2>&1; }
+video_restart() { standby || svc S31prudynt restart; }
+daynightd_reload() { [ -f "$DAYNIGHTD_PID" ] && kill -HUP "$(cat "$DAYNIGHTD_PID")" 2>/dev/null; }
+is_night() { [ "$(cat "$MODE_FILE" 2>/dev/null)" = night ]; }
+ir_leds() { light ir850 "$1" >/dev/null 2>&1; light ir940 "$1" >/dev/null 2>&1; }
+onoff() { case "$1" in on | ON | 1 | true) echo on ;; off | OFF | 0 | false) echo off ;; esac; }
+tf() { [ "$1" = on ] && echo true || echo false; }
+vol() { # -30..120, prudynt's range
+	echo "$1" | grep -qE '^-?[0-9]{1,3}$' && [ "$1" -ge -30 ] && [ "$1" -le 120 ]
 }
 
-apply_country() {
-	c=$(echo "$1" | tr 'a-z' 'A-Z')
-	case "$c" in
-		[A-Z][A-Z]) save COUNTRY "$c"; log "WiFi country $c (applied when the WiFi driver loads)" ;;
-		"") ;;
-		*) log "E-ajuste: COUNTRY must be two letters (ES, FR, US...): ignored" ;;
+# apply_key KEY VALUE LIVE: check one setting, keep it and, with LIVE=1, put
+# it into effect now. Returns 1 (and logs E-ajuste) when the value is refused.
+apply_key() {
+	k=$1; v=$2; now=$3
+	case "$k" in
+	COUNTRY)
+		c=$(echo "$v" | tr 'a-z' 'A-Z')
+		echo "$c" | grep -qE '^[A-Z][A-Z]$' || { bad "COUNTRY must be two letters (ES, FR, US...)"; return 1; }
+		save COUNTRY "$c"; log "WiFi country $c (applied when the WiFi driver loads)" ;;
+	WIFI_MAC) # keep the factory address (printed on the label): DHCP reservations
+		# are made against it, and Thingino would otherwise make up a new one.
+		m=$(echo "$v" | tr 'A-F-' 'a-f:')
+		echo "$m" | grep -qE '^[0-9a-f][02468ace](:[0-9a-f]{2}){5}$' && [ "$m" != 00:00:00:00:00:00 ] ||
+			{ bad "WIFI_MAC must look like E4:AA:EC:12:34:56"; return 1; }
+		json_th wlan.mac "$m"; log "WiFi MAC $m (applied when the WiFi starts)" ;;
+	HOSTNAME)
+		echo "$v" | grep -qE '^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$' ||
+			{ bad "HOSTNAME may only use letters, digits and '-'"; return 1; }
+		echo "$v" >/etc/hostname; save HOSTNAME "$v" ;;
+	TZ)
+		echo "$v" | grep -qE '^[A-Za-z0-9_+/-]+$' || { bad "TZ must be a name like Europe/Madrid"; return 1; }
+		echo "$v" >/etc/timezone; save TZ "$v" ;;
+	NTP)
+		echo "$v" | grep -qE '^[A-Za-z0-9.,:-]+$' || { bad "NTP must be host names separated by commas"; return 1; }
+		: >/etc/default/ntp.conf
+		for s in $(echo "$v" | tr ',' ' '); do echo "server $s iburst" >>/etc/default/ntp.conf; done
+		save NTP "$v" ;;
+	RTSP_USER) json_user rtsp.username "$v" ;;
+	RTSP_PASS) json_user rtsp.password "$v"; json_user rtsp.auth_required true; save RTSP_PASS_SET 1 ;;
+	MQTT_HOST | MQTT_USER | MQTT_PASS) save "$k" "$v" ;;
+	MQTT_PORT)
+		echo "$v" | grep -qE '^[0-9]{1,5}$' || { bad "MQTT_PORT must be a number"; return 1; }
+		save MQTT_PORT "$v" ;;
+	LANGUAGE)
+		case "$v" in en | es) save LANGUAGE "$v" ;; *) bad "LANGUAGE must be en or es"; return 1 ;; esac ;;
+	STANDBY) # the camera switch: 1 = no video, no IR, no microphone
+		case "$(onoff "$v")" in
+		on)
+			save STANDBY 1; mkdir -p "$RUN"; : >"$RUN/standby"
+			if [ "$now" = 1 ]; then svc S31prudynt stop; svc S10daynightd stop; ir_leds off; fi
+			log "standby: camera off" ;;
+		off)
+			save STANDBY 0; rm -f "$RUN/standby"
+			if [ "$now" = 1 ]; then svc S10daynightd start; svc S31prudynt start; fi
+			log "standby: camera on" ;;
+		*) bad "STANDBY must be 1 or 0"; return 1 ;;
+		esac ;;
+	DAYNIGHT)
+		case "$v" in auto) m="" ;; day | night) m=$v ;; *) bad "DAYNIGHT must be auto, day or night"; return 1 ;; esac
+		json_th daynight.force_mode "$m"
+		if [ "$now" = 1 ] && ! standby; then
+			daynightd_reload
+			[ -n "$m" ] && daynight "$m" >/dev/null 2>&1
+		fi ;;
+	IR_LEDS) # off: e.g. behind a window, where the IR light bounces off the glass
+		o=$(onoff "$v"); [ -n "$o" ] || { bad "IR_LEDS must be on or off"; return 1; }
+		json_th daynight.controls.ir850 "$(tf "$o")"; json_th daynight.controls.ir940 "$(tf "$o")"
+		if [ "$now" = 1 ] && ! standby; then
+			daynightd_reload
+			is_night && ir_leds "$o"
+		fi ;;
+	FLIP) # upside-down mounting: rotate the picture 180 degrees
+		o=$(onoff "$v"); [ -n "$o" ] || { bad "FLIP must be on or off"; return 1; }
+		json_user image.vflip "$(tf "$o")"; json_user image.hflip "$(tf "$o")"
+		[ "$now" = 1 ] && live "{\"image\":{\"vflip\":$(tf "$o"),\"hflip\":$(tf "$o")}}" ;;
+	MAINS_HZ)
+		case "$v" in 50) n=1 ;; 60) n=2 ;; off | 0) n=0 ;; *) bad "MAINS_HZ must be 50, 60 or off"; return 1 ;; esac
+		json_user image.anti_flicker $n
+		[ "$now" = 1 ] && live "{\"image\":{\"anti_flicker\":$n}}" ;;
+	CODEC_CH0)
+		case "$(echo "$v" | tr 'A-Z' 'a-z')" in
+		h265 | hevc) json_user stream0.format H265 ;;
+		h264 | avc) json_user stream0.format H264 ;;
+		*) bad "CODEC_CH0 must be h265 or h264"; return 1 ;;
+		esac
+		[ "$now" = 1 ] && video_restart ;;
+	DETECT_RES)
+		case "$v" in
+		640x360) json_user stream1.width 640; json_user stream1.height 360 ;;
+		1280x720) json_user stream1.width 1280; json_user stream1.height 720 ;;
+		*) bad "DETECT_RES must be 640x360 or 1280x720"; return 1 ;;
+		esac
+		[ "$now" = 1 ] && video_restart ;;
+	MIC | SPEAKER)
+		o=$(onoff "$v"); [ -n "$o" ] || { bad "$k must be on or off"; return 1; }
+		[ "$k" = MIC ] && p=mic_enabled || p=spk_enabled
+		json_user "audio.$p" "$(tf "$o")"
+		[ "$now" = 1 ] && live "{\"audio\":{\"$p\":$(tf "$o")}}" ;;
+	MIC_VOL | SPK_VOL)
+		vol "$v" || { bad "$k must be a number from -30 to 120"; return 1; }
+		[ "$k" = MIC_VOL ] && p=mic_vol || p=spk_vol
+		json_user "audio.$p" "$v"
+		[ "$now" = 1 ] && live "{\"audio\":{\"$p\":$v}}" ;;
+	*) bad "unknown setting $k"; return 1 ;;
 	esac
+	return 0
 }
 
 apply_file() {
@@ -66,68 +186,31 @@ apply_file() {
 		if wlan configure "$ssid" "$pass" >/dev/null 2>&1; then log "WiFi network set"
 		else log "E-wifi: the WiFi name or password was rejected (WPA2 needs 8-63 characters)"; fi
 	fi
-
-	apply_country "$(val COUNTRY "$f")"
-
-	v=$(val HOSTNAME "$f")
-	if [ -n "$v" ]; then
-		if echo "$v" | grep -qE '^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$'; then
-			echo "$v" >/etc/hostname; save HOSTNAME "$v"
-		else log "E-ajuste: HOSTNAME may only use letters, digits and '-': ignored"; fi
-	fi
-
-	v=$(val TZ "$f")
-	[ -n "$v" ] && { echo "$v" >/etc/timezone; save TZ "$v"; }
-
-	v=$(val NTP "$f")
-	if [ -n "$v" ]; then
-		: >/etc/default/ntp.conf
-		for s in $(echo "$v" | tr ',' ' '); do echo "server $s iburst" >>/etc/default/ntp.conf; done
-		save NTP "$v"
-	fi
-
-	v=$(val RTSP_USER "$f"); [ -n "$v" ] && json_user rtsp.username "$v"
-	v=$(val RTSP_PASS "$f")
-	if [ -n "$v" ]; then json_user rtsp.password "$v"; json_user rtsp.auth_required true; save RTSP_PASS_SET 1; fi
-
-	case "$(val MAINS_HZ "$f")" in
-		50) json_user image.anti_flicker 1; save MAINS_HZ 50 ;;
-		60) json_user image.anti_flicker 2; save MAINS_HZ 60 ;;
-		off | 0) json_user image.anti_flicker 0; save MAINS_HZ off ;;
-		"") ;;
-		*) log "E-ajuste: MAINS_HZ must be 50, 60 or off: ignored" ;;
-	esac
-
-	case "$(val CODEC_CH0 "$f" | tr 'A-Z' 'a-z')" in
-		h265 | hevc) json_user stream0.format H265; save CODEC_CH0 h265 ;;
-		h264 | avc) json_user stream0.format H264; save CODEC_CH0 h264 ;;
-		"") ;;
-		*) log "E-ajuste: CODEC_CH0 must be h265 or h264: ignored" ;;
-	esac
-
-	case "$(val DETECT_RES "$f")" in
-		640x360) json_user stream1.width 640; json_user stream1.height 360; save DETECT_RES 640x360 ;;
-		1280x720) json_user stream1.width 1280; json_user stream1.height 720; save DETECT_RES 1280x720 ;;
-		"") ;;
-		*) log "E-ajuste: DETECT_RES must be 640x360 or 1280x720: ignored" ;;
-	esac
-
-	case "$(val IR_MODE "$f")" in
-		auto) jct "$THINGINO_JSON" set daynight.force_mode "" >/dev/null 2>&1
-			jct "$THINGINO_JSON" set daynight.controls.ir850 true >/dev/null 2>&1
-			jct "$THINGINO_JSON" set daynight.controls.ir940 true >/dev/null 2>&1; save IR_MODE auto ;;
-		off) jct "$THINGINO_JSON" set daynight.force_mode "" >/dev/null 2>&1
-			jct "$THINGINO_JSON" set daynight.controls.ir850 false >/dev/null 2>&1
-			jct "$THINGINO_JSON" set daynight.controls.ir940 false >/dev/null 2>&1; save IR_MODE off ;;
-		on) jct "$THINGINO_JSON" set daynight.force_mode night >/dev/null 2>&1; save IR_MODE on ;;
-		"") ;;
-		*) log "E-ajuste: IR_MODE must be auto, off or on: ignored" ;;
-	esac
-
-	for k in MQTT_HOST MQTT_PORT MQTT_USER MQTT_PASS MQTT_PREFIX; do
-		v=$(val $k "$f"); [ -n "$v" ] && save $k "$v"
+	for k in COUNTRY WIFI_MAC HOSTNAME TZ NTP RTSP_USER RTSP_PASS LANGUAGE $SETTABLE \
+		MQTT_HOST MQTT_PORT MQTT_USER MQTT_PASS; do
+		v=$(val "$k" "$f"); [ -n "$v" ] && apply_key "$k" "$v" 0
 	done
 	return 0
+}
+
+set_one() {
+	case "$SETTABLE" in *" $1 "*) ;; *) bad "$1 cannot be changed from Home Assistant"; return 2 ;; esac
+	apply_key "$1" "$2" 1
+}
+
+# Every setting Home Assistant shows, as it is in effect now.
+state() {
+	s=$(val STANDBY "$SAVED" 2>/dev/null); echo "STANDBY=${s:-0}"
+	m=$(th daynight.force_mode); echo "DAYNIGHT=${m:-auto}"
+	[ "$(th daynight.controls.ir850)" = false ] && echo IR_LEDS=off || echo IR_LEDS=on
+	[ "$(eff image.vflip)" = true ] && echo FLIP=on || echo FLIP=off
+	case "$(eff image.anti_flicker)" in 1) echo MAINS_HZ=50 ;; 2) echo MAINS_HZ=60 ;; *) echo MAINS_HZ=off ;; esac
+	[ "$(eff stream0.format)" = H264 ] && echo CODEC_CH0=h264 || echo CODEC_CH0=h265
+	echo "DETECT_RES=$(eff stream1.width)x$(eff stream1.height)"
+	[ "$(eff audio.mic_enabled)" = false ] && echo MIC=off || echo MIC=on
+	[ "$(eff audio.spk_enabled)" = false ] && echo SPEAKER=off || echo SPEAKER=on
+	v=$(eff audio.mic_vol); echo "MIC_VOL=${v:-80}"
+	v=$(eff audio.spk_vol); echo "SPK_VOL=${v:-60}"
 }
 
 # A copy for the SD card with every password replaced: the card is easy to lose.
@@ -146,11 +229,18 @@ early() {
 	else
 		rm -f "$WIFI_OPTIONS"
 	fi
+	# Standby survives a power cut: the streamer and daynightd (both patched
+	# at build time) do not start while this flag exists.
+	if [ "$(val STANDBY "$SAVED" 2>/dev/null)" = 1 ]; then mkdir -p "$RUN"; : >"$RUN/standby"
+	else rm -f "$RUN/standby"; fi
 	return 0
 }
 
 # Thingino ships "thingino"/"thingino" for RTSP. A public image must never
 # keep a well-known password: make a random one and leave it on the SD card.
+random_pass() {
+	tr -dc 'A-Za-z0-9' </dev/urandom 2>/dev/null | head -c 16
+}
 rtsp_default() {
 	[ "$(val RTSP_PASS_SET "$SAVED" 2>/dev/null)" = 1 ] && return 0
 	p=$(random_pass)
@@ -170,9 +260,11 @@ rtsp_default() {
 
 case "$1" in
 	apply) apply_file "$2" ;;
+	set) [ $# -eq 3 ] || { echo "Usage: $0 set <KEY> <VALUE>" >&2; exit 2; }; set_one "$2" "$3" ;;
+	state) state ;;
 	redacted) redacted "$2" ;;
 	early) early ;;
 	rtsp-default) rtsp_default "$2" ;;
 	get) val "$2" "$SAVED" ;;
-	*) echo "Usage: $0 {apply <file>|redacted <file>|early|rtsp-default [sd-dir]|get <KEY>}" >&2; exit 2 ;;
+	*) echo "Usage: $0 {apply <file>|set <KEY> <VALUE>|state|redacted <file>|early|rtsp-default [sd-dir]|get <KEY>}" >&2; exit 2 ;;
 esac

@@ -13,7 +13,8 @@ apt-get install -y -q --no-install-recommends ca-certificates locales tzdata \
 	rsync swig unzip wget ripgrep shfmt nodejs npm build-essential ccache libcrypt-dev libgmp-dev \
 	libncurses-dev libusb-1.0-0-dev u-boot-tools vim-tiny whiptail python3 python3-jsonschema \
 	python3-gmpy2 python3-setuptools python3-dev python3-pyelftools libssl-dev libgnutls28-dev \
-	xxd sudo openssl jq busybox-static
+	xxd sudo openssl jq busybox-static \
+	mosquitto mosquitto-clients
 # WSL: Windows paths have spaces, and Buildroot refuses a PATH with spaces.
 if grep -qi microsoft /proc/version 2>/dev/null && ! grep -q appendWindowsPath /etc/wsl.conf 2>/dev/null; then
 	printf '[interop]\nappendWindowsPath=false\n' >>/etc/wsl.conf
