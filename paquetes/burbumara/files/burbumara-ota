@@ -1,0 +1,193 @@
+#!/bin/sh
+# BurbuMara firmware update (started by the Home Assistant update entity).
+#
+#   burbumara-ota install [BASE_URL]
+#
+# What it writes: ONLY the kernel and rootfs partitions. The bootloader, its
+# environment and the data partition (settings, WiFi, passwords) are never
+# touched, so a camera keeps its settings and the bootloader stays as it was.
+#
+# Order, so that nothing is touched until everything has been checked:
+#   1. download the release manifest (model, version, size and SHA-256 of each
+#      part) and its signature; check the signature with the built-in key;
+#   2. check the model, the version and that each part fits its partition;
+#   3. stop the services, check there is RAM for both parts, download them
+#      and check their SHA-256;
+#   4. stage 2, from RAM: busybox and the flash tools are copied to tmpfs and
+#      run from there; the hardware watchdog is fed from there; each part is
+#      written, read back and compared (3 tries); then the camera restarts.
+# A failure in 1-3 restarts the services and changes nothing.
+# Result in /etc/burbumara-ota.last (data partition, kept).
+#
+# BurbuMara (c) Nebur692 - GPL-2.0
+
+TAG=burbumara-ota
+W=/tmp/bm-ota
+LOCK=/run/burbumara/ota.lock
+LAST=/etc/burbumara-ota.last
+REPO_FILE=/usr/share/burbumara/repo
+VERSION_FILE=/usr/share/burbumara/version
+OS_RELEASE=/etc/os-release
+PROC_MTD=/proc/mtd
+DEV=/dev
+MEMINFO=/proc/meminfo
+INITD=/etc/init.d
+BUSYBOX=/bin/busybox
+FIRMA=/usr/sbin/burbumara-firma
+RAM_SPARE_KB=4096       # left free after both parts are in RAM
+# Services that stay up while flashing: network (to be reachable) and SSH.
+KEEP=" S36wireless S38wpa_supplicant S40network S40wired-gateway S41ifplugd S30dropbear K99watchdog "
+
+log() { logger -t "$TAG" "$*" 2>/dev/null; echo "$TAG: $*" >&2; }
+result() { echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) $*" >"$LAST"; }
+fail() { log "E-ota: $*"; result "error $*"; exit 1; }
+val() { sed -n "s/^$1=//p" "$2" | head -n 1; }
+mtd_of() { sed -n "s/^\(mtd[0-9]*\): \([0-9a-f]*\) [0-9a-f]* \"$1\"$/\1/p" "$PROC_MTD"; }
+mtd_size() { s=$(sed -n "s/^mtd[0-9]*: \([0-9a-f]*\) [0-9a-f]* \"$1\"$/\1/p" "$PROC_MTD"); [ -n "$s" ] && echo $((0x$s)); }
+get() { curl -fsSL --max-time "$2" -o "$3" "$1"; }
+
+services() { # services stop|start: everything but the network and SSH
+	if [ "$1" = stop ]; then list=$(ls -r "$INITD"/S* 2>/dev/null); else list=$(ls "$INITD"/S* 2>/dev/null); fi
+	for s in $list; do
+		case "$KEEP" in *" ${s##*/} "*) continue ;; esac
+		[ -x "$s" ] && "$s" "$1" >/dev/null 2>&1
+	done
+}
+
+install() {
+	base=$1
+	if [ -z "$base" ]; then
+		repo=$(cat "$REPO_FILE" 2>/dev/null)
+		[ -n "$repo" ] || fail "no update source in this firmware"
+	fi
+	model=$(val IMAGE_ID "$OS_RELEASE" | tr -d '"')
+	have=$(cat "$VERSION_FILE" 2>/dev/null)
+	[ -n "$model" ] || fail "cannot tell this camera's model"
+
+	rm -rf "$W"; mkdir -p "$W" || fail "cannot use $W"
+	m=$W/manifest
+	# 1. The manifest of the latest release, and its signature.
+	[ -n "$base" ] || base="https://github.com/$repo/releases/latest/download"
+	get "$base/$model.manifest" 60 "$m" && get "$base/$model.manifest.sig" 60 "$m.sig" ||
+		fail "no update for this model ($model) in the latest release"
+	"$FIRMA" "$m" "$m.sig" >/dev/null 2>&1 || fail "the update is NOT signed by BurbuMara: refused"
+
+	# 2. Model, version, sizes.
+	[ "$(val BURBUMARA_OTA "$m")" = 1 ] || fail "unknown update format"
+	[ "$(val IMAGE_ID "$m")" = "$model" ] || fail "the update is for another model ($(val IMAGE_ID "$m"))"
+	ver=$(val VERSION "$m")
+	echo "$ver" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$' || fail "bad version in the update"
+	[ "$ver" != "$have" ] || { log "version $ver is already installed"; result "ok $ver already installed"; exit 0; }
+	ks=$(val KERNEL_SIZE "$m"); rs=$(val ROOTFS_SIZE "$m")
+	kh=$(val KERNEL_SHA256 "$m"); rh=$(val ROOTFS_SHA256 "$m")
+	for x in "$ks" "$rs"; do echo "$x" | grep -qE '^[0-9]+$' && [ "$x" -gt 0 ] || fail "bad size in the update"; done
+	for x in "$kh" "$rh"; do echo "$x" | grep -qE '^[0-9a-f]{64}$' || fail "bad checksum in the update"; done
+	kdev=$(mtd_of kernel); rdev=$(mtd_of rootfs)
+	[ -n "$kdev" ] && [ -n "$rdev" ] || fail "no kernel/rootfs partitions on this camera"
+	[ "$ks" -le "$(mtd_size kernel)" ] || fail "the new kernel does not fit its partition"
+	[ "$rs" -le "$(mtd_size rootfs)" ] || fail "the new system does not fit its partition"
+	# A release made from another tag than its manifest says is refused by the
+	# checksums below; the parts come from the manifest's own tag.
+	[ -n "$repo" ] && base="https://github.com/$repo/releases/download/v$ver"
+
+	# 3. RAM for both parts, with the services stopped.
+	log "updating $have -> $ver: stopping the services"
+	services stop
+	sync; echo 3 >/proc/sys/vm/drop_caches 2>/dev/null
+	free_kb=$(sed -n 's/^MemAvailable: *\([0-9]*\) kB$/\1/p' "$MEMINFO")
+	need_kb=$(( (ks + rs) / 1024 + RAM_SPARE_KB ))
+	if [ -z "$free_kb" ] || [ "$free_kb" -lt "$need_kb" ]; then
+		services start; fail "not enough free memory (${free_kb:-?} kB, need $need_kb kB)"
+	fi
+	if ! get "$base/$model.kernel" 300 "$W/kernel" || ! get "$base/$model.rootfs" 600 "$W/rootfs"; then
+		rm -f "$W/kernel" "$W/rootfs"; services start; fail "download failed"
+	fi
+	if [ "$(wc -c <"$W/kernel")" != "$ks" ] || [ "$(sha256sum "$W/kernel" | cut -d' ' -f1)" != "$kh" ] ||
+		[ "$(wc -c <"$W/rootfs")" != "$rs" ] || [ "$(sha256sum "$W/rootfs" | cut -d' ' -f1)" != "$rh" ]; then
+		rm -f "$W/kernel" "$W/rootfs"; services start; fail "the download is damaged (checksum)"
+	fi
+
+	# 4. Stage 2 runs from tmpfs: nothing may be read from the rootfs while it
+	# is being rewritten.
+	mkdir -p "$W/bin"
+	cp "$BUSYBOX" "$W/busybox" || { services start; fail "cannot copy busybox to RAM"; }
+	for a in sh dd sha256sum head cut wc sync sleep date echo cat logger watchdog killall pidof rmdir; do
+		ln -sf ../busybox "$W/bin/$a"
+	done
+	for t in flashcp flash_eraseall reboot; do
+		p=$(command -v $t) || { services start; fail "missing $t"; }
+		# A busybox applet (a bare name when the shell prefers its applets,
+		# or a link to busybox) becomes a link to the copy; a program is copied.
+		case "$p" in
+		*/*) case "$(readlink -f "$p")" in */busybox*) p="" ;; esac ;;
+		*) p="" ;;
+		esac
+		if [ -z "$p" ]; then ln -sf ../busybox "$W/bin/$t"; else cp "$p" "$W/bin/$t"; fi ||
+			{ services start; fail "cannot copy $t to RAM"; }
+	done
+	cp "$0" "$W/stage2" || { services start; fail "cannot copy the updater to RAM"; }
+	printf 'KDEV=%s\nRDEV=%s\nKS=%s\nRS=%s\nKH=%s\nRH=%s\nVER=%s\n' \
+		"$kdev" "$rdev" "$ks" "$rs" "$kh" "$rh" "$ver" >"$W/plan"
+	log "writing version $ver from RAM"
+	exec env -i PATH="$W/bin" OTA_REBOOT="$OTA_REBOOT" "$W/busybox" sh "$W/stage2" stage2 "$W" "$LAST" "$DEV" "$LOCK"
+}
+
+# ---------------------------------------------------------------- stage 2
+stage2() {
+	W=$1; LAST=$2; DEV=$3; LOCK=$4
+	trap '' HUP INT TERM
+	exec >>"$W/ota.log" 2>&1
+	. "$W/plan"   # written by stage 1 above: only KEY=value lines
+
+	# Feed the hardware watchdog from RAM (the JZ driver allows one opener).
+	wd=""
+	if [ -c "$DEV/watchdog" ]; then
+		killall watchdog 2>/dev/null
+		n=0; while pidof watchdog >/dev/null 2>&1 && [ $n -lt 10 ]; do sleep 1; n=$((n + 1)); done
+		watchdog -T 10 -t 5 -F "$DEV/watchdog" &
+		wd=$!
+	fi
+
+	write() { # write <dev> <file> <size> <sha256>
+		t=1
+		while [ $t -le 3 ]; do
+			"$W/bin/flash_eraseall" "$DEV/$1" >/dev/null 2>&1
+			if "$W/bin/flashcp" "$2" "$DEV/$1" >/dev/null 2>&1; then
+				got=$(dd if="$DEV/$1" bs=4096 count=$((($3 + 4095) / 4096)) 2>/dev/null | head -c "$3" | sha256sum | cut -d' ' -f1)
+				[ "$got" = "$4" ] && { echo "$1 written and read back (try $t)"; return 0; }
+				echo "$1: read back differs (try $t)"
+			else
+				echo "$1: flashcp failed (try $t)"
+			fi
+			t=$((t + 1)); sleep 2
+		done
+		return 1
+	}
+
+	if write "$KDEV" "$W/kernel" "$KS" "$KH" && write "$RDEV" "$W/rootfs" "$RS" "$RH"; then
+		echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) ok $VER installed" >"$LAST"
+		logger -t burbumara-ota "version $VER written: restarting"
+		sync; sleep 2
+		if [ -n "$OTA_REBOOT" ]; then "$OTA_REBOOT"; exit 0; fi
+		echo wdt >/proc/jz/reset/reset 2>/dev/null; sleep 2
+		"$W/bin/reboot" -f
+		exit 0
+	fi
+	# The partitions may be half written: do NOT restart into them. The
+	# network and SSH are still up; recovery is the SD card (see the README).
+	echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) error flash write failed: recover with the SD card" >"$LAST"
+	logger -t burbumara-ota "E-ota: flash write failed after 3 tries: recover with the SD card"
+	[ -n "$wd" ] && kill "$wd" 2>/dev/null   # the applet disarms the timer on TERM
+	rmdir "$LOCK" 2>/dev/null                 # a retry is allowed
+	exit 1
+}
+
+case "$1" in
+	install)
+		mkdir -p "${LOCK%/*}"
+		mkdir "$LOCK" 2>/dev/null || { log "an update is already running"; exit 1; }
+		trap 'rmdir "$LOCK" 2>/dev/null' EXIT
+		install "$2" ;;
+	stage2) stage2 "$2" "$3" "$4" "$5" ;;
+	*) echo "Usage: $0 install [BASE_URL]" >&2; exit 2 ;;
+esac

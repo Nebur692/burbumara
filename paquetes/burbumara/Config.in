@@ -1,6 +1,7 @@
 config BR2_PACKAGE_BURBUMARA
 	bool "BurbuMara"
 	depends on BR2_PACKAGE_THINGINO_JCT
+	select BR2_PACKAGE_MBEDTLS
 	help
 	  BurbuMara: Frigate-native camera firmware on top of Thingino.
 	  First-boot settings from burbumara.conf on the SD card, kernel

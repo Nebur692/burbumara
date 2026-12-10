@@ -1,0 +1,182 @@
+#!/bin/bash
+# Test bench for burbumara-ota (firmware updates) and burbumara-firma.
+#
+#   herramientas/banco-ota.sh <busybox> <jct>
+#
+# Runs the real updater under busybox ash in a throw-away root. The flash is
+# faked: /proc/mtd lists two partitions whose /dev/mtdN are plain files, and
+# flashcp/flash_eraseall are stand-ins on them. Releases are local files
+# (file:// URLs) signed with a throw-away key; the checker is built for this
+# machine with that key. Nothing touches a real partition, the real
+# watchdog, or reboots this machine.
+# Needs gcc, the mbedtls headers (libmbedtls-dev), openssl and curl.
+# Prints OK/FAIL per case and exits 1 if any case fails.
+#
+# BurbuMara (c) Nebur692 - GPL-2.0
+set -u
+BB=${1:?busybox binary}; JCT=${2:?jct binary}
+REPO=$(cd "$(dirname "$0")/.." && pwd)
+FILES=$REPO/paquetes/burbumara/files
+for t in gcc openssl curl; do command -v $t >/dev/null || { echo "missing: $t"; exit 2; }; done
+BASE=$(mktemp -d "${TMPDIR:-/tmp}/burbumara-banco-ota.XXXXXX")
+trap 'rm -r -- "${BASE:?}"' EXIT
+. "$REPO/herramientas/raiz-falsa.sh"
+
+MODEL=test_cam_t31
+# Two keys: the one built into the checker, and a stranger's.
+openssl ecparam -name prime256v1 -genkey -noout -out "$BASE/key" 2>/dev/null
+openssl ec -in "$BASE/key" -pubout -out "$BASE/key.pub" 2>/dev/null
+openssl ecparam -name prime256v1 -genkey -noout -out "$BASE/other" 2>/dev/null
+sed 's/.*/"&\\n"/' "$BASE/key.pub" >"$BASE/burbumara-firma.pub.h"
+gcc -Os -Wall -Wextra -Werror -I"$BASE" -o "$BASE/firma" "$REPO/paquetes/burbumara/src/burbumara-firma.c" -lmbedcrypto ||
+	{ echo "FAIL  build of burbumara-firma"; exit 1; }
+
+# A release: kernel, rootfs, manifest, signature. $1 = dir, $2 = version,
+# $3 = model, $4 = signing key; KS/RS = sizes in bytes.
+release() {
+	d=$1; mkdir -p "$d"
+	head -c "${KS:-100000}" /dev/urandom >"$d/$3.kernel"
+	head -c "${RS:-300000}" /dev/urandom >"$d/$3.rootfs"
+	{
+		echo BURBUMARA_OTA=1; echo "IMAGE_ID=$3"; echo "VERSION=$2"
+		echo "KERNEL_SIZE=$(wc -c <"$d/$3.kernel")"; echo "KERNEL_SHA256=$(sha256sum "$d/$3.kernel" | cut -d' ' -f1)"
+		echo "ROOTFS_SIZE=$(wc -c <"$d/$3.rootfs")"; echo "ROOTFS_SHA256=$(sha256sum "$d/$3.rootfs" | cut -d' ' -f1)"
+	} >"$d/$3.manifest"
+	openssl dgst -sha256 -sign "$4" -out "$d/$3.manifest.sig" "$d/$3.manifest"
+}
+
+camera() {
+	mkroot "$1"; R=$BASE/$1
+	mkdir -p "$R/dev" "$R/proc" "$R/usr/share/burbumara" "$R/tmp" "$R/run/burbumara"
+	printf 'mtd0: 00050000 00010000 "boot"\nmtd3: 00190000 00010000 "kernel"\nmtd4: 00700000 00010000 "rootfs"\nmtd5: 00700000 00010000 "data"\n' >"$R/proc/mtd"
+	for m in mtd0 mtd3 mtd4 mtd5; do printf 'OLD %s\n' $m >"$R/dev/$m"; done
+	printf 'MemTotal: 38000 kB\nMemAvailable: 20000 kB\n' >"$R/proc/meminfo"
+	printf 'IMAGE_ID=%s\n' "$MODEL" >"$R/etc/os-release"
+	echo 0.1.0 >"$R/usr/share/burbumara/version"
+	cp "$BASE/firma" "$R/bin/burbumara-firma"; cp "$BB" "$R/bin/busybox.copy"
+	ln -sf "$(command -v curl)" "$R/bin/curl"
+	rm -f "$R/bin/flashcp" "$R/bin/flash_eraseall" "$R/bin/reboot"
+	# flashcp writes the file; $ROOT/flashmode: fail = always fails,
+	# corrupt-once = the first write is damaged (read back must catch it).
+	cat >"$R/bin/flashcp" <<-'EOF'
+	#!/bin/sh
+	echo "flashcp ${2##*/}" >>"$ROOT/calls"
+	case "$(cat "$ROOT/flashmode" 2>/dev/null)" in
+	fail) exit 1 ;;
+	corrupt-once) /bin/rm -f "$ROOT/flashmode"; /usr/bin/head -c 4096 /dev/urandom >"$2"; exit 0 ;;
+	esac
+	cat "$1" >"$2"
+	EOF
+	printf '#!/bin/sh\necho "flash_eraseall ${1##*/}" >>"$ROOT/calls"\n: >"$1"\n' >"$R/bin/flash_eraseall"
+	printf '#!/bin/sh\necho reboot >>"$ROOT/calls"\n' >"$R/bin/reboot"
+	for s in S31prudynt S33burbumara-vigia S92burbumara-agente S40network S30dropbear; do
+		printf '#!/bin/sh\necho "%s $1" >>"$ROOT/calls"\n' "$s" >"$R/etc/init.d/$s"
+	done
+	rm -f "$R/etc/init.d/S10daynightd"
+	# Stage 2 runs with a clean environment (no $ROOT): these three must
+	# carry the root's path, or they would write outside it.
+	sed -i "s|\$ROOT|$R|g" "$R/bin/flashcp" "$R/bin/flash_eraseall" "$R/bin/reboot"
+	chmod +x "$R"/bin/flashcp "$R"/bin/flash_eraseall "$R"/bin/reboot "$R"/etc/init.d/*
+	: >"$R/calls"
+	sed -e "1s|^#!/bin/sh|#!$R/bin/sh|" \
+		-e "s|^W=/tmp/bm-ota$|W=$R/tmp/bm-ota|" -e "s|^LOCK=/run/|LOCK=$R/run/|" \
+		-e "s|^LAST=/etc/|LAST=$R/etc/|" -e "s|^REPO_FILE=/usr/|REPO_FILE=$R/usr/|" \
+		-e "s|^VERSION_FILE=/usr/|VERSION_FILE=$R/usr/|" -e "s|^OS_RELEASE=/etc/|OS_RELEASE=$R/etc/|" \
+		-e "s|^PROC_MTD=/proc/mtd$|PROC_MTD=$R/proc/mtd|" -e "s|^DEV=/dev$|DEV=$R/dev|" \
+		-e "s|^MEMINFO=/proc/meminfo$|MEMINFO=$R/proc/meminfo|" -e "s|^INITD=/etc/init.d$|INITD=$R/etc/init.d|" \
+		-e "s|^BUSYBOX=/bin/busybox$|BUSYBOX=$R/bin/busybox.copy|" \
+		-e "s|^FIRMA=/usr/sbin/burbumara-firma$|FIRMA=$R/bin/burbumara-firma|" \
+		-e "s|/proc/sys/vm/drop_caches|$R/drop_caches|" -e "s|/proc/jz/reset/reset|$R/jz_reset|" \
+		"$FILES/burbumara-ota" >"$R/bin/burbumara-ota"
+	chmod +x "$R/bin/burbumara-ota"
+	# Every system path must have been moved into the root.
+	if grep -E '^(W|LOCK|LAST|REPO_FILE|VERSION_FILE|OS_RELEASE|PROC_MTD|DEV|MEMINFO|INITD|BUSYBOX|FIRMA)=/' "$R/bin/burbumara-ota" |
+		grep -qv "^[A-Z_]*=$R/" || grep -qE '"?/proc/(sys|jz)' "$R/bin/burbumara-ota" ||
+		[ "$(grep -cE "^(W|LOCK|LAST|REPO_FILE|VERSION_FILE|OS_RELEASE|PROC_MTD|DEV|MEMINFO|INITD|BUSYBOX|FIRMA)=$R/" "$R/bin/burbumara-ota")" != 12 ]; then
+		echo "STOP: a real system path is left in the updater under test"; exit 3
+	fi
+}
+ota() { # ota <release dir>: run the update; returns its exit code
+	env -i ROOT="$R" PATH="$R/bin" OTA_REBOOT="$R/bin/reboot" "$R/bin/sh" -c "burbumara-ota install file://$1" >>"$R/out" 2>&1
+}
+# The stage 2 runs detached from stage 1's exec: wait for its result.
+until_() { for _ in $(seq $(($1 * 10))); do eval "$2" && return 0; sleep 0.1; done; return 1; }
+same() { cmp -s "$1" "$2"; }
+untouched() { [ "$(cat "$R/dev/mtd3")" = "OLD mtd3" ] && [ "$(cat "$R/dev/mtd4")" = "OLD mtd4" ]; }
+
+# 1. A good update: both parts written and read back, data and boot untouched.
+camera good; REL=$BASE/rel-good; release "$REL" 0.2.0 $MODEL "$BASE/key"
+ota "$REL"
+check "good: restart asked"              'until_ 10 "grep -q ^reboot\$ \"$R/calls\""'
+check "good: kernel written"             'same "$R/dev/mtd3" "$REL/$MODEL.kernel"'
+check "good: rootfs written"             'same "$R/dev/mtd4" "$REL/$MODEL.rootfs"'
+check "good: boot and data untouched"    '[ "$(cat "$R/dev/mtd0")" = "OLD mtd0" ] && [ "$(cat "$R/dev/mtd5")" = "OLD mtd5" ]'
+check "good: result ok 0.2.0"            'grep -q " ok 0.2.0 installed$" "$R/etc/burbumara-ota.last"'
+check "good: services stopped"           'grep -q "^S31prudynt stop$" "$R/calls" && grep -q "^S92burbumara-agente stop$" "$R/calls"'
+check "good: network and SSH kept"       '! grep -q "^S40network stop$" "$R/calls" && ! grep -q "^S30dropbear stop$" "$R/calls"'
+
+# 2. Signed by someone else: refused before anything is stopped or written.
+camera badsig; REL=$BASE/rel-badsig; release "$REL" 0.2.0 $MODEL "$BASE/other"
+ota "$REL"; rc=$?
+check "bad signature: refused (1)"       '[ $rc = 1 ] && grep -q "NOT signed" "$R/out"'
+check "bad signature: nothing done"      'untouched && [ ! -s "$R/calls" ]'
+
+# 3. Another model.
+camera model; REL=$BASE/rel-model; release "$REL" 0.2.0 $MODEL "$BASE/key"
+sed -i "s/^IMAGE_ID=.*/IMAGE_ID=other_cam/" "$REL/$MODEL.manifest"
+openssl dgst -sha256 -sign "$BASE/key" -out "$REL/$MODEL.manifest.sig" "$REL/$MODEL.manifest"
+ota "$REL"; rc=$?
+check "other model: refused"             '[ $rc = 1 ] && grep -q "another model" "$R/out" && untouched && [ ! -s "$R/calls" ]'
+
+# 4. The version already installed.
+camera same; REL=$BASE/rel-same; release "$REL" 0.1.0 $MODEL "$BASE/key"
+ota "$REL"; rc=$?
+check "same version: nothing to do (0)"  '[ $rc = 0 ] && untouched && [ ! -s "$R/calls" ]'
+
+# 5. A part damaged on the way: services back, nothing written.
+camera damaged; REL=$BASE/rel-damaged; release "$REL" 0.2.0 $MODEL "$BASE/key"
+printf 'X' | dd of="$REL/$MODEL.rootfs" bs=1 seek=1000 conv=notrunc 2>/dev/null
+ota "$REL"; rc=$?
+check "damaged: refused (checksum)"      '[ $rc = 1 ] && grep -q "damaged" "$R/out" && untouched'
+check "damaged: services started again"  'grep -q "^S31prudynt start$" "$R/calls"'
+
+# 6. Not enough RAM for both parts.
+camera ram; REL=$BASE/rel-ram; release "$REL" 0.2.0 $MODEL "$BASE/key"
+printf 'MemAvailable: 3000 kB\n' >"$R/proc/meminfo"
+ota "$REL"; rc=$?
+check "low RAM: refused, services back"  '[ $rc = 1 ] && grep -q "not enough free memory" "$R/out" && untouched && grep -q "^S31prudynt start$" "$R/calls"'
+
+# 7. Larger than its partition.
+camera big; REL=$BASE/rel-big; KS=1700000 release "$REL" 0.2.0 $MODEL "$BASE/key"
+ota "$REL"; rc=$?
+check "too big: refused before stopping" '[ $rc = 1 ] && grep -q "does not fit" "$R/out" && untouched && [ ! -s "$R/calls" ]'
+
+# 8. Writing fails 3 times: no restart, error kept, a retry is allowed.
+camera wfail; REL=$BASE/rel-wfail; release "$REL" 0.2.0 $MODEL "$BASE/key"; echo fail >"$R/flashmode"
+ota "$REL"
+check "write fails: error recorded"      'until_ 30 "grep -q \"error flash write failed\" \"$R/etc/burbumara-ota.last\""'
+check "write fails: 3 tries, no restart" '[ "$(grep -c "^flashcp mtd3$" "$R/calls")" = 3 ] && ! grep -q "^reboot$" "$R/calls"'
+check "write fails: lock released"       '[ ! -e "$R/run/burbumara/ota.lock" ]'
+
+# 9. The first write comes out wrong: the read back catches it, try 2 is good.
+camera reread; REL=$BASE/rel-reread; release "$REL" 0.2.0 $MODEL "$BASE/key"; echo corrupt-once >"$R/flashmode"
+ota "$REL"
+check "bad write: caught and retried"    'until_ 15 "grep -q ^reboot\$ \"$R/calls\"" && same "$R/dev/mtd3" "$REL/$MODEL.kernel" && grep -q "read back differs (try 1)" "$R/tmp/bm-ota/ota.log"'
+
+# 10. Two updates at once: the second is refused.
+camera lock; REL=$BASE/rel-lock; release "$REL" 0.2.0 $MODEL "$BASE/key"; mkdir -p "$R/run/burbumara/ota.lock"
+ota "$REL"; rc=$?
+check "already running: refused"         '[ $rc = 1 ] && untouched && [ ! -s "$R/calls" ]'
+
+# 11. A command hidden in the manifest is never run (it is signed, but checked).
+camera inject; REL=$BASE/rel-inject; release "$REL" '0.2.0;touch$IFS'"$BASE"'/pwned' $MODEL "$BASE/key"
+ota "$REL"; rc=$?
+check "injected version: refused"        '[ $rc = 1 ] && grep -q "bad version" "$R/out" && [ ! -e "$BASE/pwned" ] && untouched'
+
+# 12. The checker on its own: a changed manifest no longer matches.
+REL=$BASE/rel-good; cp "$REL/$MODEL.manifest" "$BASE/m2"; echo "VERSION=9.9.9" >>"$BASE/m2"
+"$BASE/firma" "$BASE/m2" "$REL/$MODEL.manifest.sig" 2>/dev/null; rc=$?
+check "checker: changed manifest = 1"    '[ $rc = 1 ]'
+
+echo "---"; [ $fails = 0 ] && echo "ALL OK" || echo "$fails FAILED"
+[ $fails = 0 ]

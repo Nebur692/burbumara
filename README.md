@@ -16,6 +16,16 @@ Built on top of [Thingino](https://github.com/themactep/thingino-firmware). Not 
   only way back to the stock firmware.
 - `docs/`: hardware notes and how-tos.
 
+**Home Assistant.** Set `MQTT_HOST` (and its user and password) in `burbumara.conf` and the camera appears on its own through
+MQTT discovery: a *Camera* switch (standby: no video, no infrared, no microphone; it holds after a power cut), day/night,
+infrared LEDs, 180° rotation, mains frequency, main codec, detection stream size, microphone and speaker, restart,
+diagnostics, and a *Firmware* update entity.
+
+**Updates.** The *Firmware* entity offers each new GitHub release. An update only rewrites the kernel and the system: the
+bootloader and the settings are never touched. Nothing is written until the release's signature, the camera model, the
+checksums and the free memory have been checked; each part is read back after writing. If writing ever failed, the camera
+stays on (network and SSH up) and is recovered with the full image on the microSD card, like a first install.
+
 Licence: GPL-2.0, like Thingino.
 
 ## Español
@@ -34,5 +44,16 @@ Sin relación con Xiaomi.
 - `herramientas/solo-copia/`: copia completa de la flash desde la microSD, sin escribir nada en la cámara. Guarda esa copia: es
   la única forma de volver al firmware original.
 - `docs/`: notas de hardware y guías.
+
+**Home Assistant.** Pon `MQTT_HOST` (y su usuario y contraseña) en `burbumara.conf` y la cámara aparece sola por el
+descubrimiento MQTT: interruptor *Cámara* (reposo: sin vídeo, sin infrarrojos y sin micrófono; aguanta un corte de luz),
+día/noche, LED infrarrojos, giro de 180°, frecuencia de la red, códec principal, tamaño de la emisión de detección, micrófono y
+altavoz, reinicio, diagnóstico y una entidad de actualización *Firmware*.
+
+**Actualizaciones.** La entidad *Firmware* ofrece cada publicación nueva de GitHub. Una actualización solo regraba el núcleo y
+el sistema: el cargador de arranque y los ajustes no se tocan nunca. No se escribe nada hasta comprobar la firma de la
+publicación, el modelo de la cámara, las sumas de control y la memoria libre; cada parte se relee después de grabarla. Si
+alguna vez fallara la grabación, la cámara sigue encendida (con red y SSH) y se recupera con la imagen completa en la
+microSD, como en la primera instalación.
 
 Licencia: GPL-2.0, como Thingino.

@@ -11,12 +11,18 @@ BURBUMARA_LICENSE = GPL-2.0
 # Where the firmware looks for its updates.
 BURBUMARA_REPO = Nebur692/burbumara
 
+BURBUMARA_DEPENDENCIES = mbedtls
+
 # The Home Assistant agent: one C file, no library beyond the C library.
+# The update signature checker: the release public key built in, mbedtls.
 define BURBUMARA_BUILD_CMDS
 	$(TARGET_CC) $(TARGET_CFLAGS) -Os -Wall -Wextra -Werror \
 		-DBURBUMARA_REPO='"$(BURBUMARA_REPO)"' \
 		-o $(@D)/burbumara-agente $(@D)/src/burbumara-agente.c $(TARGET_LDFLAGS)
-	$(TARGET_STRIP) $(@D)/burbumara-agente
+	sed 's/.*/"&\\n"/' $(@D)/files/burbumara-firma.pub >$(@D)/src/burbumara-firma.pub.h
+	$(TARGET_CC) $(TARGET_CFLAGS) -Os -Wall -Wextra -Werror -I$(@D)/src \
+		-o $(@D)/burbumara-firma $(@D)/src/burbumara-firma.c $(TARGET_LDFLAGS) -lmbedcrypto
+	$(TARGET_STRIP) $(@D)/burbumara-agente $(@D)/burbumara-firma
 endef
 
 # Compressed swap in RAM, like the vendor firmware (zram 16 MB, swappiness 100).
@@ -33,8 +39,11 @@ define BURBUMARA_INSTALL_TARGET_CMDS
 	$(INSTALL) -D -m 0755 $(@D)/files/burbumara-vigia $(TARGET_DIR)/usr/sbin/burbumara-vigia
 	$(INSTALL) -D -m 0755 $(@D)/files/S92burbumara-agente $(TARGET_DIR)/etc/init.d/S92burbumara-agente
 	$(INSTALL) -D -m 0755 $(@D)/burbumara-agente $(TARGET_DIR)/usr/sbin/burbumara-agente
+	$(INSTALL) -D -m 0755 $(@D)/burbumara-firma $(TARGET_DIR)/usr/sbin/burbumara-firma
+	$(INSTALL) -D -m 0755 $(@D)/files/burbumara-ota $(TARGET_DIR)/usr/sbin/burbumara-ota
 	$(INSTALL) -D -m 0644 $(@D)/files/burbumara.conf.example $(TARGET_DIR)/usr/share/burbumara/burbumara.conf.example
 	echo "$(BURBUMARA_VERSION)" >$(TARGET_DIR)/usr/share/burbumara/version
+	echo "$(BURBUMARA_REPO)" >$(TARGET_DIR)/usr/share/burbumara/repo
 endef
 
 # Standby (the "Camera" switch) must hold after a power cut: the streamer and
