@@ -1,0 +1,23 @@
+#!/bin/sh
+# BurbuMara video watchdog (see /usr/sbin/burbumara-vigia).
+# BurbuMara (c) Nebur692 - GPL-2.0
+
+PIDFILE=/run/burbumara-vigia.pid
+
+start() {
+	echo -c 15 "Starting the BurbuMara video watchdog"
+	start-stop-daemon -S -b -m -p "$PIDFILE" -x /usr/sbin/burbumara-vigia
+}
+
+stop() {
+	start-stop-daemon -K -p "$PIDFILE" >/dev/null 2>&1
+	rm -f "$PIDFILE"
+}
+
+case "$1" in
+	start) start ;;
+	stop) stop ;;
+	restart) stop; sleep 1; start ;;
+	*) echo "Usage: $0 {start|stop|restart}"; exit 1 ;;
+esac
+exit 0

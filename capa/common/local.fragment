@@ -1,0 +1,11 @@
+# BurbuMara: Buildroot options on top of the Thingino camera profile.
+BR2_PACKAGE_BURBUMARA=y
+# Streamer: prudynt-t (RTSP with ONVIF backchannel for two-way talk).
+BR2_PACKAGE_THINGINO_STREAMER_PRUDYNT=y
+# BR2_PACKAGE_THINGINO_STREAMER_RAPTOR is not set
+# No ONVIF daemon: Frigate only uses ONVIF for PTZ.
+# BR2_PACKAGE_THINGINO_ONVIF is not set
+# Home Assistant: BurbuMara's own agent replaces the shell one.
+# BR2_PACKAGE_THINGINO_HA is not set
+# Compressed swap in RAM.
+BR2_PACKAGE_THINGINO_SYSTEM_ZRAM=y

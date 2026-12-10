@@ -1,0 +1,178 @@
+#!/bin/sh
+# BurbuMara settings.
+#
+#   burbumara-conf apply <file>   apply a burbumara.conf (first boot, from the SD card)
+#   burbumara-conf early          before the kernel modules load: WiFi country
+#   burbumara-conf rtsp-default   make sure RTSP never keeps a well-known password
+#   burbumara-conf get <KEY>      print one saved setting
+#
+# Saved settings live in /etc/burbumara.conf (writable data partition, kept by
+# updates). Secrets never go there except MQTT_PASS (file mode 600); the WiFi
+# password goes to wpa_supplicant and the RTSP one to prudynt's user layer.
+#
+# BurbuMara (c) Nebur692 - GPL-2.0
+
+export LC_ALL=C
+SAVED=/etc/burbumara.conf
+PRUDYNT_USER=/etc/prudynt.user.json
+THINGINO_JSON=/etc/thingino.json
+# WiFi driver of this camera (RTL8189FTV). Country option file for modprobe.
+WIFI_MODULE=8189fs
+WIFI_OPTIONS=/etc/modprobe.d/burbumara-wifi.conf
+TAG=burbumara
+
+log() { logger -t "$TAG" "$*"; echo "$TAG: $*" >&2; }
+
+# Value of KEY from a KEY=VALUE file. No eval: the file is data, never code.
+# Strips a Windows CR and one pair of surrounding double quotes.
+val() {
+	sed -n "s/^[[:space:]]*$1[[:space:]]*=//p" "$2" | tail -n 1 | tr -d '\r' |
+		sed 's/^[[:space:]]*//; s/[[:space:]]*$//; s/^"\(.*\)"$/\1/'
+}
+
+# Save one non-secret setting (replace the line or add it).
+save() {
+	[ -f "$SAVED" ] || { : >"$SAVED"; chmod 600 "$SAVED"; }
+	grep -v "^$1=" "$SAVED" >"$SAVED.tmp"
+	printf '%s=%s\n' "$1" "$2" >>"$SAVED.tmp"
+	mv "$SAVED.tmp" "$SAVED"
+	chmod 600 "$SAVED"
+}
+
+json_user() { # prudynt user layer: key value
+	[ -s "$PRUDYNT_USER" ] || echo '{}' >"$PRUDYNT_USER"
+	jct "$PRUDYNT_USER" set "$1" "$2" >/dev/null 2>&1 || log "E-ajuste: could not set $1"
+}
+
+random_pass() {
+	tr -dc 'A-Za-z0-9' </dev/urandom 2>/dev/null | head -c 16
+}
+
+apply_country() {
+	c=$(echo "$1" | tr 'a-z' 'A-Z')
+	case "$c" in
+		[A-Z][A-Z]) save COUNTRY "$c"; log "WiFi country $c (applied when the WiFi driver loads)" ;;
+		"") ;;
+		*) log "E-ajuste: COUNTRY must be two letters (ES, FR, US...): ignored" ;;
+	esac
+}
+
+apply_file() {
+	f=$1
+	[ -r "$f" ] || { log "E-ajuste: cannot read $f"; return 1; }
+
+	ssid=$(val WIFI_SSID "$f"); pass=$(val WIFI_PASS "$f")
+	if [ -n "$ssid" ]; then
+		if wlan configure "$ssid" "$pass" >/dev/null 2>&1; then log "WiFi network set"
+		else log "E-wifi: the WiFi name or password was rejected (WPA2 needs 8-63 characters)"; fi
+	fi
+
+	apply_country "$(val COUNTRY "$f")"
+
+	v=$(val HOSTNAME "$f")
+	if [ -n "$v" ]; then
+		if echo "$v" | grep -qE '^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$'; then
+			echo "$v" >/etc/hostname; save HOSTNAME "$v"
+		else log "E-ajuste: HOSTNAME may only use letters, digits and '-': ignored"; fi
+	fi
+
+	v=$(val TZ "$f")
+	[ -n "$v" ] && { echo "$v" >/etc/timezone; save TZ "$v"; }
+
+	v=$(val NTP "$f")
+	if [ -n "$v" ]; then
+		: >/etc/default/ntp.conf
+		for s in $(echo "$v" | tr ',' ' '); do echo "server $s iburst" >>/etc/default/ntp.conf; done
+		save NTP "$v"
+	fi
+
+	v=$(val RTSP_USER "$f"); [ -n "$v" ] && json_user rtsp.username "$v"
+	v=$(val RTSP_PASS "$f")
+	if [ -n "$v" ]; then json_user rtsp.password "$v"; json_user rtsp.auth_required true; save RTSP_PASS_SET 1; fi
+
+	case "$(val MAINS_HZ "$f")" in
+		50) json_user image.anti_flicker 1; save MAINS_HZ 50 ;;
+		60) json_user image.anti_flicker 2; save MAINS_HZ 60 ;;
+		off | 0) json_user image.anti_flicker 0; save MAINS_HZ off ;;
+		"") ;;
+		*) log "E-ajuste: MAINS_HZ must be 50, 60 or off: ignored" ;;
+	esac
+
+	case "$(val CODEC_CH0 "$f" | tr 'A-Z' 'a-z')" in
+		h265 | hevc) json_user stream0.format H265; save CODEC_CH0 h265 ;;
+		h264 | avc) json_user stream0.format H264; save CODEC_CH0 h264 ;;
+		"") ;;
+		*) log "E-ajuste: CODEC_CH0 must be h265 or h264: ignored" ;;
+	esac
+
+	case "$(val DETECT_RES "$f")" in
+		640x360) json_user stream1.width 640; json_user stream1.height 360; save DETECT_RES 640x360 ;;
+		1280x720) json_user stream1.width 1280; json_user stream1.height 720; save DETECT_RES 1280x720 ;;
+		"") ;;
+		*) log "E-ajuste: DETECT_RES must be 640x360 or 1280x720: ignored" ;;
+	esac
+
+	case "$(val IR_MODE "$f")" in
+		auto) jct "$THINGINO_JSON" set daynight.force_mode "" >/dev/null 2>&1
+			jct "$THINGINO_JSON" set daynight.controls.ir850 true >/dev/null 2>&1
+			jct "$THINGINO_JSON" set daynight.controls.ir940 true >/dev/null 2>&1; save IR_MODE auto ;;
+		off) jct "$THINGINO_JSON" set daynight.force_mode "" >/dev/null 2>&1
+			jct "$THINGINO_JSON" set daynight.controls.ir850 false >/dev/null 2>&1
+			jct "$THINGINO_JSON" set daynight.controls.ir940 false >/dev/null 2>&1; save IR_MODE off ;;
+		on) jct "$THINGINO_JSON" set daynight.force_mode night >/dev/null 2>&1; save IR_MODE on ;;
+		"") ;;
+		*) log "E-ajuste: IR_MODE must be auto, off or on: ignored" ;;
+	esac
+
+	for k in MQTT_HOST MQTT_PORT MQTT_USER MQTT_PASS MQTT_PREFIX; do
+		v=$(val $k "$f"); [ -n "$v" ] && save $k "$v"
+	done
+	return 0
+}
+
+# A copy for the SD card with every password replaced: the card is easy to lose.
+redacted() {
+	sed 's/^\([[:space:]]*[A-Z_]*PASS[[:space:]]*=\).*/\1(saved in the camera)/' "$1"
+}
+
+early() {
+	# The WiFi driver is loaded by S36wireless with options fixed at build
+	# time; busybox modprobe adds the options of /etc/modprobe.d, which lives
+	# in the data partition and survives updates.
+	c=$(val COUNTRY "$SAVED" 2>/dev/null)
+	if [ -n "$c" ]; then
+		mkdir -p "$(dirname "$WIFI_OPTIONS")"
+		echo "options $WIFI_MODULE rtw_country_code=$c" >"$WIFI_OPTIONS"
+	else
+		rm -f "$WIFI_OPTIONS"
+	fi
+	return 0
+}
+
+# Thingino ships "thingino"/"thingino" for RTSP. A public image must never
+# keep a well-known password: make a random one and leave it on the SD card.
+rtsp_default() {
+	[ "$(val RTSP_PASS_SET "$SAVED" 2>/dev/null)" = 1 ] && return 0
+	p=$(random_pass)
+	[ ${#p} -eq 16 ] || { log "E-rtsp: could not make a random password"; return 1; }
+	json_user rtsp.username burbumara
+	json_user rtsp.password "$p"
+	json_user rtsp.auth_required true
+	save RTSP_PASS_SET 1
+	if [ -d "$1" ]; then
+		printf 'RTSP_USER=burbumara\r\nRTSP_PASS=%s\r\n' "$p" >"$1/burbumara-rtsp.txt"
+		sync
+		log "RTSP password generated: see burbumara-rtsp.txt on the SD card"
+	else
+		log "RTSP password generated; no SD card to write it to (set RTSP_PASS in burbumara.conf)"
+	fi
+}
+
+case "$1" in
+	apply) apply_file "$2" ;;
+	redacted) redacted "$2" ;;
+	early) early ;;
+	rtsp-default) rtsp_default "$2" ;;
+	get) val "$2" "$SAVED" ;;
+	*) echo "Usage: $0 {apply <file>|redacted <file>|early|rtsp-default [sd-dir]|get <KEY>}" >&2; exit 2 ;;
+esac

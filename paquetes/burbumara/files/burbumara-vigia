@@ -1,0 +1,106 @@
+#!/bin/sh
+# BurbuMara video watchdog.
+#
+# Every 10 s: is prudynt alive, and does every channel that is encoding still
+# produce frames? (prudynt's fps keeps its last value when the encoder stalls,
+# so BurbuMara's prudynt exports the age of each channel's last frame.)
+#
+#   - a channel encoding with no new frame for 30 s, or prudynt dead: restart
+#     the video;
+#   - 3 video restarts within 10 min: reboot the camera, at most 3 times in
+#     6 h (the brake); past that, keep restarting the video every 5 min.
+#   - standby (/run/burbumara/standby) or the WiFi setup portal: do nothing.
+#
+# BurbuMara (c) Nebur692 - GPL-2.0
+
+TAG=burbumara-vigia
+INTERVAL=${VIGIA_INTERVAL:-10}
+STALL_CHECKS=3          # 3 x 10 s = 30 s without frames
+AGE_LIMIT_MS=8000       # stats refresh every second while frames flow
+RESTART_WINDOW=600      # 10 min
+RESTARTS_TO_REBOOT=3
+REBOOTS_MAX=3           # per 6 h
+REBOOT_LOG=/etc/burbumara-vigia.reboots
+QUIET_AFTER=21600       # 6 h of uptime: the reboot brake starts over
+BRAKED_RETRY=300        # with the brake on, retry the video every 5 min
+STATE=/run/burbumara
+
+log() { logger -t "$TAG" "$*"; }
+uptime_s() { cut -d. -f1 /proc/uptime; }
+
+restart_video() {
+	log "E-video: $1: restarting the video"
+	/etc/init.d/S31prudynt restart >/dev/null 2>&1
+	echo "$(uptime_s)" >>"$STATE/restarts"
+}
+
+recent_restarts() {
+	now=$(uptime_s); n=0
+	[ -f "$STATE/restarts" ] || { echo 0; return; }
+	while read -r t; do [ $((now - t)) -le $RESTART_WINDOW ] && n=$((n + 1)); done <"$STATE/restarts"
+	echo $n
+}
+
+reboots_used() {
+	[ -f "$REBOOT_LOG" ] || { echo 0; return; }
+	grep -c . "$REBOOT_LOG"
+}
+
+mkdir -p "$STATE"
+: >"$STATE/restarts"
+s0=0; s1=0; dead=0; last_braked=0
+
+while true; do
+	sleep "$INTERVAL"
+
+	# A long healthy run clears the reboot brake.
+	[ "$(uptime_s)" -gt $QUIET_AFTER ] && [ -s "$REBOOT_LOG" ] && rm -f "$REBOOT_LOG"
+
+	if [ -f "$STATE/standby" ] || [ -f /run/portal_mode ]; then
+		s0=0; s1=0; dead=0; continue
+	fi
+
+	if ! pidof prudynt >/dev/null 2>&1; then
+		dead=$((dead + 1))
+		[ $dead -ge 2 ] && { restart_video "prudynt is not running"; dead=0; s0=0; s1=0; }
+	else
+		dead=0
+		m=$(prudyntctl metrics 2>/dev/null)
+		for c in 0 1; do
+			act=$(echo "$m" | sed -n "s/^burbumara_stream_active{stream=\"$c\"} //p")
+			age=$(echo "$m" | sed -n "s/^burbumara_stream_age_ms{stream=\"$c\"} //p")
+			bad=0
+			if [ "$act" = 1 ]; then
+				if [ -z "$age" ] || [ "$age" -lt 0 ] || [ "$age" -gt $AGE_LIMIT_MS ]; then bad=1; fi
+			fi
+			if [ $c = 0 ]; then
+				[ $bad = 1 ] && s0=$((s0 + 1)) || s0=0
+			else
+				[ $bad = 1 ] && s1=$((s1 + 1)) || s1=0
+			fi
+		done
+		if [ $s0 -ge $STALL_CHECKS ] || [ $s1 -ge $STALL_CHECKS ]; then
+			restart_video "no frames for 30 s (ch0 checks=$s0, ch1 checks=$s1)"
+			s0=0; s1=0
+		else
+			continue
+		fi
+	fi
+
+	# A restart just happened: too many in a row means the video stack is stuck.
+	if [ "$(recent_restarts)" -ge $RESTARTS_TO_REBOOT ]; then
+		if [ "$(reboots_used)" -lt $REBOOTS_MAX ]; then
+			log "E-video: $RESTARTS_TO_REBOOT video restarts in 10 min: rebooting the camera"
+			date +%s >>"$REBOOT_LOG"
+			sync
+			reboot
+			exit 0
+		fi
+		now=$(uptime_s)
+		if [ $((now - last_braked)) -ge $BRAKED_RETRY ]; then
+			log "E-video: reboot brake on ($REBOOTS_MAX reboots in 6 h): only restarting the video"
+			last_braked=$now
+		fi
+		sleep $BRAKED_RETRY
+	fi
+done

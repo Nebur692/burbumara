@@ -1,0 +1,3 @@
+{
+  "zram": { "enabled": true, "size_mb": 16 }
+}

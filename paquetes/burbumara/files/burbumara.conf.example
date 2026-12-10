@@ -1,0 +1,49 @@
+# BurbuMara - first-boot settings
+#
+# Save this file as "burbumara.conf" in the root of the microSD card (FAT32),
+# put the card in the camera and power it on. The camera applies it, deletes
+# it and leaves "burbumara.conf.applied" with every password blanked out.
+# Lines starting with # are ignored. Only WIFI_SSID and WIFI_PASS are needed.
+#
+# Guarda este fichero como «burbumara.conf» en la raíz de la microSD (FAT32),
+# mete la tarjeta en la cámara y enciéndela. La cámara lo aplica, lo borra y
+# deja «burbumara.conf.applied» con todas las contraseñas tapadas.
+# Las líneas que empiezan por # no cuentan. Solo hacen falta WIFI_SSID y WIFI_PASS.
+
+# --- WiFi (2.4 GHz only) ---
+WIFI_SSID=
+WIFI_PASS=
+# Two-letter country code (ES, FR, DE, US...). Sets the allowed WiFi channels.
+# Without it the driver uses its conservative worldwide plan.
+#COUNTRY=
+
+# --- Network and time ---
+#HOSTNAME=burbumara-door
+# Time zone name from the tz database, e.g. Europe/Madrid. Default: UTC.
+#TZ=
+# NTP servers, comma separated. Default: pool.ntp.org
+#NTP=
+
+# --- RTSP (Frigate, go2rtc) ---
+# Without RTSP_PASS the camera makes a random password on first boot and
+# writes it to burbumara-rtsp.txt on the SD card.
+#RTSP_USER=burbumara
+#RTSP_PASS=
+
+# --- Video ---
+# Mains frequency for the anti-flicker filter: 50 (Europe, most of Asia and
+# Africa), 60 (most of the Americas) or off.
+#MAINS_HZ=
+# Main stream /ch0 codec: h265 (default) or h264.
+#CODEC_CH0=h265
+# Detection stream /ch1 size: 640x360 (default) or 1280x720.
+#DETECT_RES=640x360
+# Infrared: auto (default), off (e.g. behind a window: IR reflects on glass),
+# or on (always night mode).
+#IR_MODE=auto
+
+# --- Home Assistant (MQTT) ---
+#MQTT_HOST=
+#MQTT_PORT=1883
+#MQTT_USER=
+#MQTT_PASS=

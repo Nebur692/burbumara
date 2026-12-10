@@ -1,0 +1,50 @@
+{
+  "audio": {
+    "mic_enabled": true,
+    "mic_format": "AAC",
+    "spk_enabled": true,
+    "tap_enabled": false
+  },
+  "http": {
+    "enabled": false,
+    "mjpeg_enabled": false
+  },
+  "image": {
+    "anti_flicker": 0
+  },
+  "osd": {
+    "burnin": { "enabled": false }
+  },
+  "rtsp": {
+    "audio_only_enabled": false,
+    "name": "BurbuMara"
+  },
+  "stream0": {
+    "format": "H265",
+    "width": 2304,
+    "height": 1296,
+    "fps": 15,
+    "gop": 15,
+    "mode": "CAPPED_QUALITY",
+    "bitrate": 1600,
+    "max_bitrate": 2400,
+    "audio_enabled": true,
+    "rtsp_endpoint": "ch0"
+  },
+  "stream1": {
+    "format": "H264",
+    "profile": 1,
+    "width": 640,
+    "height": 360,
+    "fps": 5,
+    "gop": 5,
+    "mode": "CAPPED_QUALITY",
+    "bitrate": 300,
+    "max_bitrate": 450,
+    "qp_max": 40,
+    "audio_enabled": false,
+    "rtsp_endpoint": "ch1"
+  },
+  "stream2": { "enabled": false },
+  "stream3": { "enabled": false }
+}

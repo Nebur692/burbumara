@@ -1,0 +1,96 @@
+From: Nebur692
+Subject: [PATCH] metrics: stream activity and frame age; prudyntctl metrics (BurbuMara)
+
+fps and Bps keep their last value when the encoder stalls and drop to 0
+when nobody watches. Export whether each video channel is encoding and how
+long ago its stats were refreshed, so a watchdog can tell a frozen stream
+from an idle one. Also add the missing "prudyntctl metrics" command.
+---
+diff --git a/src/network/IPCServer.cpp b/src/network/IPCServer.cpp
+index 14d8e63..8e01f97 100644
+--- a/src/network/IPCServer.cpp
++++ b/src/network/IPCServer.cpp
+@@ -949,6 +949,31 @@ int IPCServer::handle_client(int fd) {
+              (unsigned)cfg->stream2.stats.bps);
+     write(fd, line, strlen(line));
+ 
++    /* BurbuMara: fps and Bps keep their last value when the encoder stalls,
++     * and drop to 0 when nobody watches, so neither tells a frozen stream
++     * from an idle one. Export whether the channel is encoding and how long
++     * ago its stats were last refreshed (every second while frames flow). */
++    {
++      struct timeval now_tv;
++      gettimeofday(&now_tv, NULL);
++      for (int c = 0; c < 2 && c < NUM_VIDEO_CHANNELS; c++) {
++        auto vs = global_video[c];
++        int act = (vs && vs->active) ? 1 : 0;
++        long long age = -1;
++        if (vs && vs->stream) {
++          struct timeval t = vs->stream->stats.ts;
++          if (t.tv_sec != 0)
++            age = (long long)(now_tv.tv_sec - t.tv_sec) * 1000LL +
++                  (now_tv.tv_usec - t.tv_usec) / 1000;
++        }
++        snprintf(line, sizeof(line),
++                 "burbumara_stream_active{stream=\"%d\"} %d\n"
++                 "burbumara_stream_age_ms{stream=\"%d\"} %lld\n",
++                 c, act, c, age);
++        write(fd, line, strlen(line));
++      }
++    }
++
+     // Day/Night live --- sourced from daynightd files
+     int live_brightness_pct = -1;
+     int live_ev_val = -1;
+diff --git a/src/prudyntctl.cpp b/src/prudyntctl.cpp
+index a9e8f06..a3ee646 100644
+--- a/src/prudyntctl.cpp
++++ b/src/prudyntctl.cpp
+@@ -240,15 +240,37 @@ static int cmd_events() {
+   return 0;
+ }
+ 
++// BurbuMara: the server answers METRICS (Prometheus text), but prudyntctl had
++// no command for it, so the shipped "metrics" CGI could never work.
++static int cmd_metrics() {
++  int fd = connect_sock();
++  if (fd < 0) {
++    fprintf(stderr, "prudyntctl: connect %s failed: %s\n", SOCK_PATH,
++            strerror(errno));
++    return 2;
++  }
++  const char *req = "METRICS\n";
++  (void)write(fd, req, strlen(req));
++  shutdown(fd, SHUT_WR);
++  char buf[4096];
++  ssize_t n;
++  while ((n = read(fd, buf, sizeof(buf))) > 0) {
++    write(STDOUT_FILENO, buf, n);
++  }
++  close(fd);
++  return 0;
++}
++
+ static void usage(const char *prog) {
+   fprintf(stderr,
+           "Usage:\n"
+           "  %s json <json-string>|-     # read stdin with '-'\n"
+           "  %s events                   # newline-delimited JSON events\n"
++          "  %s metrics                  # Prometheus text metrics\n"
+           "  %s snapshot [-c CH] [-q Q]  # writes a single JPEG to stdout\n"
+           "  %s mjpeg [-c CH] [-q Q] [-f F] [-w W] [-h H]\n"
+           "                              # multipart MJPEG (server-side)\n",
+-          prog, prog, prog, prog);
++          prog, prog, prog, prog, prog);
+ }
+ 
+ int main(int argc, char **argv) {
+@@ -265,6 +287,8 @@ int main(int argc, char **argv) {
+     return cmd_mjpeg(argc - 2, argv + 2);
+   } else if (strcmp(cmd, "events") == 0) {
+     return cmd_events();
++  } else if (strcmp(cmd, "metrics") == 0) {
++    return cmd_metrics();
+   } else {
+     usage(argv[0]);
+     return 1;
