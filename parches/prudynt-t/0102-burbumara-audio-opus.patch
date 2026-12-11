@@ -1,0 +1,483 @@
+From: Nebur692
+Subject: [PATCH] audio: smooth Opus both ways for Frigate (BurbuMara)
+
+Talk (Frigate -> camera speaker):
+- one Opus decoder for the whole call: Opus keeps state between packets,
+  and a new decoder for every 20 ms packet made the speaker crackle;
+- full RTP header: CSRCs, header extension and padding are skipped;
+- packets in order: repeated or late ones dropped, up to 5 lost ones
+  filled in by Opus concealment;
+- 60 ms of cushion at the start of each call against WiFi jitter;
+- a summary line per call (packets, concealed, dropped, decode errors);
+- Opus offered before AAC, so WebRTC clients pick it first.
+
+Microphone (camera -> Frigate):
+- Opus RTP time advances by the samples in each packet, following the
+  capture clock by at most 2 samples a packet (drift) or at once on a
+  real gap. The capture clock jitters and now and then jumps a frame,
+  which WebRTC heard as gaps and overlaps.
+
+diff --git a/src/audio/BackchannelWorker.cpp b/src/audio/BackchannelWorker.cpp
+index bcbbcc1..a7d8d2e 100644
+--- a/src/audio/BackchannelWorker.cpp
++++ b/src/audio/BackchannelWorker.cpp
+@@ -18,10 +18,27 @@
+ 
+ #define MODULE "BackchannelWorker"
+ 
+-BackchannelWorker::BackchannelWorker() : currentSessionId(0) {
++BackchannelWorker::BackchannelWorker()
++    : currentSessionId(0), opusDecoder(nullptr), lastFrameSamples(0),
++      statPackets(0), statConcealed(0), statDropped(0), statErrors(0) {
+ }
+ 
+-BackchannelWorker::~BackchannelWorker() = default;
++BackchannelWorker::~BackchannelWorker() {
++#if defined(USE_OPUS) && USE_OPUS
++  if (opusDecoder) {
++    opus_decoder_destroy(static_cast<OpusDecoder *>(opusDecoder));
++    opusDecoder = nullptr;
++  }
++#endif
++}
++
++void BackchannelWorker::resetOpusDecoder() {
++#if defined(USE_OPUS) && USE_OPUS
++  if (opusDecoder) {
++    opus_decoder_ctl(static_cast<OpusDecoder *>(opusDecoder), OPUS_RESET_STATE);
++  }
++#endif
++}
+ 
+ std::vector<int16_t>
+ BackchannelWorker::resampleLinear(const std::vector<int16_t> &input_pcm,
+@@ -73,21 +90,26 @@ bool BackchannelWorker::decodeFrame(const uint8_t *payload, size_t payloadSize,
+ #if defined(USE_OPUS) && USE_OPUS
+   // Software Opus decode --- IMP hardware decoder doesn't support Opus.
+   if (format == IMPBackchannelFormat::OPUS) {
+-    int error = 0;
+-    OpusDecoder *dec = opus_decoder_create(48000, 1, &error);
+-    if (!dec || error != 0) {
+-      LOG_ERROR("opus_decoder_create failed: " << error);
+-      return false;
++    if (!opusDecoder) {
++      int error = 0;
++      OpusDecoder *created = opus_decoder_create(48000, 1, &error);
++      if (!created || error != 0) {
++        LOG_ERROR("opus_decoder_create failed: " << error);
++        return false;
++      }
++      opusDecoder = created;
+     }
++    OpusDecoder *dec = static_cast<OpusDecoder *>(opusDecoder);
+     // Max Opus frame is 120ms at 48kHz = 5760 samples
+     std::vector<int16_t> pcm(5760);
+     int nsamples = opus_decode(dec, payload, static_cast<opus_int32>(payloadSize),
+                                 pcm.data(), static_cast<int>(pcm.size()), 0);
+-    opus_decoder_destroy(dec);
+     if (nsamples < 0) {
+       LOG_ERROR("opus_decode failed: " << nsamples);
++      statErrors++;
+       return false;
+     }
++    lastFrameSamples = nsamples;
+     pcm.resize(static_cast<size_t>(nsamples));
+     outPcmBuffer = std::move(pcm);
+     return true;
+@@ -160,15 +182,99 @@ bool BackchannelWorker::decodeFrame(const uint8_t *payload, size_t payloadSize,
+   return true;
+ }
+ 
++// Cushion played before the first words of a call, so that WiFi jitter
++// does not empty the speaker buffer (each underrun is a click).
++static constexpr int kPrebufferMs = 60;
++// Lost packets filled in by Opus concealment (longer gaps: plain silence).
++static constexpr int kMaxConceal = 5;
++
++int BackchannelWorker::outputRate() const {
++  int target_rate = cfg->audio.output_sample_rate();
++  if (global_audio_output) {
++    int hw =
++        global_audio_output->hardwareSampleRate.load(std::memory_order_acquire);
++    if (hw > 0) {
++      target_rate = hw;
++    }
++  }
++  return target_rate;
++}
++
++void BackchannelWorker::sendPcm(std::vector<int16_t> &&pcm, int inputRate) {
++  if (pcm.empty()) {
++    return;
++  }
++  int target_rate = outputRate();
++  if (inputRate != target_rate) {
++    pcm = resampleLinear(pcm, inputRate, target_rate);
++  }
++  AudioOutputWorker::enqueuePcm(std::move(pcm));
++}
++
++void BackchannelWorker::concealOpus(int missing) {
++#if defined(USE_OPUS) && USE_OPUS
++  if (!opusDecoder || lastFrameSamples <= 0) {
++    return;
++  }
++  for (int i = 0; i < missing; ++i) {
++    std::vector<int16_t> pcm(static_cast<size_t>(lastFrameSamples));
++    int n = opus_decode(static_cast<OpusDecoder *>(opusDecoder), nullptr, 0,
++                        pcm.data(), lastFrameSamples, 0);
++    if (n <= 0) {
++      return;
++    }
++    pcm.resize(static_cast<size_t>(n));
++    statConcealed++;
++    sendPcm(std::move(pcm), 48000);
++  }
++#else
++  (void)missing;
++#endif
++}
++
++void BackchannelWorker::sessionStart(unsigned int sessionId) {
++  currentSessionId = sessionId;
++  resetOpusDecoder();
++  seqTracker.reset();
++  lastFrameSamples = 0;
++  statPackets = statConcealed = statDropped = statErrors = 0;
++  if (cfg->audio.output_enabled) {
++    AudioOutputWorker::enqueuePcm(std::vector<int16_t>(
++        static_cast<size_t>(outputRate() / 1000 * kPrebufferMs), 0));
++  }
++}
++
++void BackchannelWorker::sessionEnd(const char *why) {
++  if (statPackets != 0) {
++    LOG_INFO("Talk session ended (" << why << "): packets=" << statPackets
++             << " concealed=" << statConcealed << " dropped=" << statDropped
++             << " decode_errors=" << statErrors);
++  }
++  currentSessionId = 0;
++  statPackets = statConcealed = statDropped = statErrors = 0;
++}
++
+ bool BackchannelWorker::processFrame(const BackchannelFrame &frame) {
+   if (!cfg->audio.output_enabled) {
+     return true;
+   }
++  statPackets++;
++#if defined(USE_OPUS) && USE_OPUS
++  if (frame.format == IMPBackchannelFormat::OPUS && frame.hasSeq) {
++    int lost = seqTracker.next(frame.seq, kMaxConceal);
++    if (lost < 0) {
++      statDropped++; // repeated, or arrived after a newer one
++      return true;
++    }
++    if (lost > 0) {
++      concealOpus(lost);
++    }
++  }
++#endif
+ 
+   std::vector<int16_t> decoded_pcm;
+   if (!decodeFrame(frame.payload.data(), frame.payload.size(), frame.format,
+                    decoded_pcm)) {
+-    // Error already logged in decodeFrame
+     return true; // Continue processing loop, maybe next frame works
+   }
+ 
+@@ -177,30 +283,8 @@ bool BackchannelWorker::processFrame(const BackchannelFrame &frame) {
+     return true; // Nothing to process
+   }
+ 
+-  // Resample only if necessary.  Use the actual hardware rate published
+-  // by AudioOutputWorker --- on platforms with a shared CODEC clock
+-  // (T10/T20/T21) the hardware may run at a different rate than the
+-  // configured output_sample_rate.
+-  int input_rate = IMPBackchannel::getFormatFrequency(frame.format);
+-  int target_rate = cfg->audio.output_sample_rate();
+-  if (global_audio_output) {
+-    int hw =
+-        global_audio_output->hardwareSampleRate.load(std::memory_order_acquire);
+-    if (hw > 0) {
+-      target_rate = hw;
+-    }
+-  }
+-  std::vector<int16_t> pcm_to_send;
+-  if (input_rate != target_rate) {
+-    pcm_to_send = resampleLinear(decoded_pcm, input_rate, target_rate);
+-  } else {
+-    pcm_to_send = std::move(decoded_pcm);
+-  }
+-
+-  if (!pcm_to_send.empty()) {
+-    AudioOutputWorker::enqueuePcm(std::move(pcm_to_send));
+-  }
+-
++  sendPcm(std::move(decoded_pcm),
++          IMPBackchannel::getFormatFrequency(frame.format));
+   return true;
+ }
+ 
+@@ -233,7 +317,7 @@ void BackchannelWorker::run() {
+ 
+     if (frame.isShutdownSentinel) {
+       LOG_DEBUG("Received shutdown sentinel --- resetting for next session");
+-      currentSessionId = 0;
++      sessionEnd("closed");
+       // Let the audio output queue drain naturally --- any queued PCM
+       // will play out in due time.  No flush, no artificial silence.
+       continue;
+@@ -250,7 +334,7 @@ void BackchannelWorker::run() {
+       if (frame.clientSessionId == currentSessionId && currentSessionId != 0) {
+         LOG_INFO("Current session " << static_cast<unsigned>(currentSessionId)
+                                     << " stopped.");
+-        currentSessionId = 0;
++        sessionEnd("stopped");
+       } else if (currentSessionId == 0) {
+         LOG_DEBUG("Stop signal received but no current session. Ignoring.");
+       } else {
+@@ -265,7 +349,7 @@ void BackchannelWorker::run() {
+     // Handle Playback Frame (Data)
+     if (currentSessionId == 0) {
+       // No current session, this frame's sender becomes the current one
+-      currentSessionId = frame.clientSessionId;
++      sessionStart(frame.clientSessionId);
+       LOG_DDEBUG("New current session "
+                << static_cast<unsigned>(currentSessionId) << " playing "
+                << IMPBackchannel::getFormatName(frame.format) << ".");
+diff --git a/src/audio/BackchannelWorker.hpp b/src/audio/BackchannelWorker.hpp
+index 2233fe2..05fbfa4 100644
+--- a/src/audio/BackchannelWorker.hpp
++++ b/src/audio/BackchannelWorker.hpp
+@@ -5,6 +5,7 @@
+ // "current"), resamples, and forwards PCM data to the audio output queue.
+ 
+ #include "audio/IMPBackchannel.hpp"
++#include "network/rtsp/BurbuRtp.hpp"
+ #include "stream/globals.hpp"
+ 
+ #include <cstdint>
+@@ -30,6 +31,18 @@ private:
+                    std::vector<int16_t> &outPcmBuffer);
+ 
+   unsigned int currentSessionId;
++  // One Opus decoder for the whole talk session: Opus keeps state between
++  // packets, so a fresh decoder per packet makes the speaker crackle.
++  void *opusDecoder;
++  void resetOpusDecoder();
++  void sessionStart(unsigned int sessionId);
++  void sessionEnd(const char *why);
++  int outputRate() const;
++  void sendPcm(std::vector<int16_t> &&pcm, int inputRate);
++  void concealOpus(int missing);
++  burbu::SeqTracker seqTracker;
++  int lastFrameSamples;
++  unsigned int statPackets, statConcealed, statDropped, statErrors;
+ 
+   BackchannelWorker(const BackchannelWorker &) = delete;
+   BackchannelWorker &operator=(const BackchannelWorker &) = delete;
+diff --git a/src/audio/IMPBackchannel.hpp b/src/audio/IMPBackchannel.hpp
+index 9a923f2..8a594ae 100644
+--- a/src/audio/IMPBackchannel.hpp
++++ b/src/audio/IMPBackchannel.hpp
+@@ -39,9 +39,9 @@
+ // https://www.rfc-editor.org/rfc/rfc3640.html
+ #if defined(USE_AAC) && USE_AAC
+ #define X_FOREACH_BACKCHANNEL_FORMAT(X)                                        \
++  X(OPUS, "OPUS", 102, 48000, "audio/opus")                                    \
+   X(AAC, "mpeg4-generic", 97, cfg->audio.output_sample_rate(),                  \
+     "audio/mpeg4-generic")                                                     \
+-  X(OPUS, "OPUS", 102, 48000, "audio/opus")                                    \
+   X(PCMU, "PCMU", 0, 8000, "audio/PCMU")                                       \
+   X(PCMA, "PCMA", 8, 8000, "audio/PCMA")                                       \
+   /* Add new formats here */
+diff --git a/src/network/rtsp/BurbuRtp.hpp b/src/network/rtsp/BurbuRtp.hpp
+new file mode 100644
+index 0000000..a630008
+--- /dev/null
++++ b/src/network/rtsp/BurbuRtp.hpp
+@@ -0,0 +1,73 @@
++#ifndef BURBU_RTP_HPP
++#define BURBU_RTP_HPP
++
++// BurbuMara: small RTP helpers for talk audio and Opus timestamps. Pure
++// functions, so they are tested on the host (herramientas/banco-audio.sh).
++
++#include <cstddef>
++#include <cstdint>
++
++namespace burbu {
++
++// Where an RTP packet's payload starts and ends, past the CSRC list, the
++// header extension and the padding (RFC 3550 5.1). WebRTC senders use
++// extensions; skipping a fixed 12 bytes fed them to the decoder.
++inline bool rtpPayload(const uint8_t *p, size_t n, size_t &off, size_t &len,
++                       uint16_t &seq) {
++  if (n < 12 || (p[0] >> 6) != 2) return false;
++  size_t o = 12 + 4u * (p[0] & 0x0F);
++  if (p[0] & 0x10) {
++    if (n < o + 4) return false;
++    o += 4 + 4u * ((static_cast<size_t>(p[o + 2]) << 8) | p[o + 3]);
++  }
++  size_t end = n;
++  if (p[0] & 0x20) {
++    uint8_t pad = p[n - 1];
++    if (pad == 0 || pad > n) return false;
++    end = n - pad;
++  }
++  if (end <= o) return false;
++  seq = static_cast<uint16_t>((p[2] << 8) | p[3]);
++  off = o;
++  len = end - o;
++  return true;
++}
++
++// Talk packets in RTP order: what to do with the next one.
++//   -1: drop it (repeated, or older than one already played);
++//    0: play it;
++//    n: n packets were lost just before it: conceal them, then play it.
++// Gaps longer than maxConceal are not concealed (the speaker just waits).
++struct SeqTracker {
++  int last = -1;
++  void reset() { last = -1; }
++  int next(uint16_t seq, int maxConceal) {
++    if (last < 0) {
++      last = seq;
++      return 0;
++    }
++    uint16_t delta = static_cast<uint16_t>(seq - static_cast<uint16_t>(last));
++    if (delta == 0 || delta > 0x8000) return -1;
++    last = seq;
++    int lost = static_cast<int>(delta) - 1;
++    return lost <= maxConceal ? lost : 0;
++  }
++};
++
++// Opus RTP time advances by exactly the samples in each packet. The capture
++// clock jitters (and now and then jumps a frame), which WebRTC hears as gaps
++// and overlaps. Follow the capture clock by at most 2 samples a packet
++// (clock drift), or at once on a real gap of a whole packet or more.
++inline uint32_t opusRtpTime(uint32_t captured, uint32_t last, int step) {
++  if (step <= 0) return captured;
++  uint32_t predicted = last + static_cast<uint32_t>(step);
++  int64_t off = static_cast<int32_t>(captured - predicted);
++  if (off <= -step || off >= step) return captured;
++  if (off > 2) off = 2;
++  if (off < -2) off = -2;
++  return predicted + static_cast<uint32_t>(off);
++}
++
++} // namespace burbu
++
++#endif
+diff --git a/src/network/rtsp/RtspServer.cpp b/src/network/rtsp/RtspServer.cpp
+index b4b7fc2..775f92a 100644
+--- a/src/network/rtsp/RtspServer.cpp
++++ b/src/network/rtsp/RtspServer.cpp
+@@ -9,6 +9,7 @@
+ #include "network/rtsp/RtspDigest.hpp"
+ #include "network/rtsp/SdpGenerator.hpp"
+ #include "network/rtsp/RtspUtils.hpp"
++#include "network/rtsp/BurbuRtp.hpp"
+ #include "util/Logger.hpp"
+ #include "util/heap.hpp"
+ #include "stream/globals.hpp"
+@@ -35,6 +36,9 @@
+ #include <sys/uio.h>
+ #include <arpa/inet.h>
+ #include <netinet/tcp.h>
++#if defined(USE_OPUS) && USE_OPUS
++#include <opus/opus.h>
++#endif
+ 
+ #undef MODULE
+ #define MODULE "SIMPLE-RTSP"
+@@ -549,10 +553,12 @@ void RtspServer::eventLoop() {
+                                       rtpBuf, sizeof(rtpBuf), MSG_DONTWAIT,
+                                       (sockaddr *)&fromAddr, &fromLen);
+                 while (nr >= 12) {
+-                    // Parse RTP header: skip 12-byte header, extract payload
++                    // Parse RTP header (CSRCs, extension, padding)
+                     uint8_t pt = rtpBuf[1] & 0x7F;
+-                    size_t payloadLen = static_cast<size_t>(nr) - 12;
+-                    if (payloadLen > 0) {
++                    size_t rtpOff = 0, payloadLen = 0;
++                    uint16_t rtpSeq = 0;
++                    if (burbu::rtpPayload(rtpBuf, static_cast<size_t>(nr),
++                                          rtpOff, payloadLen, rtpSeq)) {
+                         // Determine format from payload type
+                         IMPBackchannelFormat fmt = IMPBackchannelFormat::UNKNOWN;
+                         for (const auto &bc : backchannelFormats_) {
+@@ -575,7 +581,7 @@ void RtspServer::eventLoop() {
+                         if (fmt != IMPBackchannelFormat::UNKNOWN) {
+                             // For AAC, strip AU-header-length + AU-header
+                             // (RFC 3640: 2 bytes + 2 bytes per AU)
+-                            const uint8_t *payload = rtpBuf + 12;
++                            const uint8_t *payload = rtpBuf + rtpOff;
+ #if defined(USE_AAC) && USE_AAC
+                             if (fmt == IMPBackchannelFormat::AAC &&
+                                 payloadLen >= 4) {
+@@ -597,6 +603,8 @@ void RtspServer::eventLoop() {
+                                 frame.format = fmt;
+                                 frame.clientSessionId =
+                                     static_cast<unsigned>(s->sessionsIndex);
++                                frame.seq = rtpSeq;
++                                frame.hasSeq = true;
+                                 if (!global_backchannel->inputQueue->write(
+                                         std::move(frame))) {
+                                     LOG_DDEBUG("Backchannel queue full, "
+@@ -1079,7 +1087,10 @@ void RtspServer::handleRequest(int idx) {
+             frameLen >= 12) {
+             const uint8_t *rtp = (const uint8_t *)s->readBuf + 4;
+             uint8_t pt = rtp[1] & 0x7F;
+-            size_t payloadLen = frameLen - 12;
++            size_t rtpOff = 0, payloadLen = 0;
++            uint16_t rtpSeq = 0;
++            if (!burbu::rtpPayload(rtp, frameLen, rtpOff, payloadLen, rtpSeq))
++                payloadLen = 0;
+             IMPBackchannelFormat fmt = IMPBackchannelFormat::UNKNOWN;
+             for (const auto &bc : backchannelFormats_) {
+                 if (bc.payloadType == static_cast<int>(pt)) {
+@@ -1096,9 +1107,11 @@ void RtspServer::handleRequest(int idx) {
+             }
+             if (fmt != IMPBackchannelFormat::UNKNOWN && payloadLen > 0) {
+                 BackchannelFrame frame;
+-                frame.payload.assign(rtp + 12, rtp + 12 + payloadLen);
++                frame.payload.assign(rtp + rtpOff, rtp + rtpOff + payloadLen);
+                 frame.format = fmt;
+                 frame.clientSessionId = static_cast<unsigned>(s->sessionsIndex);
++                frame.seq = rtpSeq;
++                frame.hasSeq = true;
+                 global_backchannel->inputQueue->write(std::move(frame));
+             }
+         }
+@@ -2558,6 +2571,16 @@ bool RtspServer::sendAudioFrame(Session &s, const AudioFrame &af) {
+                 LOG_INFO("audio time base moved by " << shiftUs / 1000
+                          << " ms, re-anchored");
+             }
++#if defined(USE_OPUS) && USE_OPUS
++            // BurbuMara: no jump, so steady Opus RTP time (burbu::opusRtpTime).
++            else if (codec == "OPUS") {
++                new_ts = burbu::opusRtpTime(
++                    new_ts, s.audioRtp.timestamp,
++                    opus_packet_get_nb_samples(
++                        af.data.data(),
++                        static_cast<opus_int32>(af.data.size()), 48000));
++            }
++#endif
+         }
+         s.audioRtp.timestamp = new_ts;
+         s.hasAudioRtpTs = true;
+diff --git a/src/stream/globals.hpp b/src/stream/globals.hpp
+index 6ebfbef..abf01db 100644
+--- a/src/stream/globals.hpp
++++ b/src/stream/globals.hpp
+@@ -75,6 +75,8 @@ struct BackchannelFrame {
+   IMPBackchannelFormat format;
+   unsigned int clientSessionId;
+   bool isShutdownSentinel{false};
++  uint16_t seq{0};
++  bool hasSeq{false};
+ };
+ 
+ struct VideoTapEntry {
