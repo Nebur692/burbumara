@@ -19,10 +19,10 @@ trap 'rm -r -- "${BASE:?}"' EXIT
 
 # 1. Full file, Windows line endings and quotes; then the card is redacted.
 mkroot full; R=$BASE/full
-printf 'WIFI_SSID="Mi red con espacios"\r\nWIFI_PASS=una clave=con igual\r\nCOUNTRY=es\r\nHOSTNAME=cam-door\r\nTZ=Europe/Madrid\r\nNTP=a.example,b.example\r\nRTSP_USER=frigate\r\nRTSP_PASS=secreto123\r\nMAINS_HZ=50\r\nCODEC_CH0=H264\r\nDETECT_RES=1280x720\r\nIR_LEDS=off\r\nMQTT_HOST=10.0.0.2\r\nMQTT_PASS=mqttpass\r\n' >"$R/sd/burbumara.conf"
+printf 'WIFI_SSID="Mi red con espacios"\r\nWIFI_PASS=una clave=con #igual\r\nCOUNTRY=es\r\nHOSTNAME=cam-door\r\nTZ=Europe/Madrid\r\nNTP=a.example,b.example\r\nRTSP_USER=frigate\r\nRTSP_PASS=secreto123\r\nMAINS_HZ=50\r\nCODEC_CH0=H264\r\nDETECT_RES=1280x720\r\nIR_LEDS=off\r\nMQTT_HOST=10.0.0.2\r\nMQTT_PASS=mqttpass\r\n' >"$R/sd/burbumara.conf"
 run "$R" S10burbumara start
 check "full: wifi ssid with spaces"      '[ "$(sed -n 1p "$R/etc/wlan.called")" = "Mi red con espacios" ]'
-check "full: wifi pass with ="           '[ "$(sed -n 2p "$R/etc/wlan.called")" = "una clave=con igual" ]'
+check "full: wifi pass with = and #"     '[ "$(sed -n 2p "$R/etc/wlan.called")" = "una clave=con #igual" ]'
 check "full: country upper-cased"        'grep -q "^COUNTRY=ES$" "$R/etc/burbumara.conf"'
 check "full: country in modprobe.d"     '[ "$(cat "$R/etc/modprobe.d/burbumara-wifi.conf")" = "options 8189fs rtw_country_code=ES" ]'
 check "full: hostname"                   '[ "$(cat "$R/etc/hostname")" = cam-door ]'
