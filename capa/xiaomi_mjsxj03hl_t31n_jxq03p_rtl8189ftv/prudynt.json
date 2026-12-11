@@ -1,7 +1,8 @@
 {
   "audio": {
     "mic_enabled": true,
-    "mic_format": "AAC",
+    "mic_format": "OPUS",
+    "mic_hq": true,
     "spk_enabled": true,
     "tap_enabled": false
   },
