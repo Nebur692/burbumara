@@ -4,7 +4,7 @@
 #
 ################################################################################
 
-BURBUMARA_VERSION = 0.1.2
+BURBUMARA_VERSION = 0.1.3
 BURBUMARA_SITE_METHOD = local
 BURBUMARA_SITE = $(BR2_EXTERNAL_THINGINO_PATH)/package/burbumara
 BURBUMARA_LICENSE = GPL-2.0
@@ -70,8 +70,27 @@ define BURBUMARA_REMOVE_ONVIF
 		$(TARGET_DIR)/etc/onvif.json $(TARGET_DIR)/etc/init.d/S96onvif_discovery \
 		$(TARGET_DIR)/etc/init.d/S97onvif_notify
 endef
+# Services of Thingino that BurbuMara does not use: each one less is memory
+# and an open door less. mdnsd (.local names: Home Assistant and Frigate use
+# MQTT and the address), WireGuard (no VPN on the camera), the local recorder
+# (Frigate records) and mqttsub (the web page's MQTT; the agent is ours).
+# Kept: netwatch (it restarts the camera if the network stays lost, which
+# nothing else does), the console getty (serial port only) and the web page.
+# Thingino installs them whatever the configuration says, so they are taken
+# out here, after every package is in. The streamer's start-up waits up to
+# 2 x 15 s for the recorder: that wait goes too.
+define BURBUMARA_REMOVE_UNUSED
+	rm -f $(TARGET_DIR)/etc/init.d/S50mdnsd $(TARGET_DIR)/usr/sbin/mdnsd $(TARGET_DIR)/usr/bin/mquery \
+		$(TARGET_DIR)/etc/init.d/S42wireguard $(TARGET_DIR)/usr/bin/wg $(TARGET_DIR)/usr/bin/wg-quick \
+		$(TARGET_DIR)/etc/init.d/S98recorder $(TARGET_DIR)/etc/init.d/S95recordmgr $(TARGET_DIR)/usr/sbin/recordmgr \
+		$(TARGET_DIR)/etc/init.d/S91mqttsub
+	f=$(TARGET_DIR)/etc/init.d/S31prudynt; \
+	grep -q '^resume_recorder() {$$' $$f || { echo "burbumara: no resume_recorder() in S31prudynt"; exit 1; }; \
+	grep -q 'S98recorder ] || return 0' $$f || \
+		sed -i '/^resume_recorder() {$$/a\	[ -x /etc/init.d/S98recorder ] || return 0' $$f
+endef
 ifeq ($(BR2_PACKAGE_BURBUMARA),y)
-TARGET_FINALIZE_HOOKS += BURBUMARA_REMOVE_ONVIF BURBUMARA_STANDBY_GUARD
+TARGET_FINALIZE_HOOKS += BURBUMARA_REMOVE_ONVIF BURBUMARA_REMOVE_UNUSED BURBUMARA_STANDBY_GUARD
 endif
 
 $(eval $(generic-package))

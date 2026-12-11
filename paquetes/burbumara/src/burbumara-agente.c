@@ -221,21 +221,36 @@ static void clean(char *s)
 }
 
 /* Run a program (no shell) and collect its output. Returns the exit code. */
-static int run(char *const argv[], char *out, size_t size)
+/* Run a program; its output into out. in, if given, is its stdin: the way a
+ * password is handed over (a command line is visible to ps). */
+static int run_in(char *const argv[], const char *in, char *out, size_t size)
 {
-	int pfd[2];
+	int pfd[2], ifd[2] = { -1, -1 };
 	if (pipe(pfd) < 0) return -1;
+	if (in && pipe(ifd) < 0) { close(pfd[0]); close(pfd[1]); return -1; }
 	pid_t pid = fork();
-	if (pid < 0) { close(pfd[0]); close(pfd[1]); return -1; }
+	if (pid < 0) {
+		close(pfd[0]); close(pfd[1]);
+		if (in) { close(ifd[0]); close(ifd[1]); }
+		return -1;
+	}
 	if (pid == 0) {
 		dup2(pfd[1], 1);
 		int nul = open("/dev/null", O_RDWR);
-		if (nul >= 0) { dup2(nul, 0); dup2(nul, 2); }
+		if (nul >= 0) { dup2(in ? ifd[0] : nul, 0); dup2(nul, 2); }
 		close(pfd[0]);
+		if (in) close(ifd[1]);
 		execv(argv[0], argv);
 		_exit(127);
 	}
 	close(pfd[1]);
+	if (in) {
+		/* A short line: it fits the pipe, so it never blocks. */
+		close(ifd[0]);
+		size_t l = strlen(in);
+		if (write(ifd[1], in, l) != (ssize_t)l || write(ifd[1], "\n", 1) != 1) {}
+		close(ifd[1]);
+	}
 	size_t n = 0;
 	if (out && size) out[0] = 0;
 	for (;;) {
@@ -256,6 +271,8 @@ static int run(char *const argv[], char *out, size_t size)
 	while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
 	return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
 }
+
+static int run(char *const argv[], char *out, size_t size) { return run_in(argv, NULL, out, size); }
 
 /* ------------------------------------------------------------------ */
 /* Settings and identity                                               */
@@ -312,7 +329,7 @@ static void load_identity(void)
 /* ------------------------------------------------------------------ */
 /* Entities                                                            */
 
-enum kind { SWITCH, SELECT, NUMBER };
+enum kind { SWITCH, SELECT, NUMBER, TEXT };
 
 typedef struct {
 	const char *obj, *en, *es, *key, *icon;
@@ -320,7 +337,7 @@ typedef struct {
 	int invert;                    /* switch: shown ON when the setting is off */
 	const char *values[4];         /* select: what burbumara-conf takes   */
 	const char *lab_en[4], *lab_es[4];
-	int min, max;                  /* number */
+	int min, max;                  /* number; text: length */
 } ent_t;
 
 #define E(o, n_en, n_es, k, ic, kd) .obj = o, .en = n_en, .es = n_es, .key = k, .icon = ic, .kind = kd
@@ -345,6 +362,10 @@ static const ent_t ENTS[] = {
 	{ E("speaker", "Speaker", "Altavoz", "SPEAKER", "mdi:speaker", SWITCH) },
 	{ E("spk_vol", "Speaker volume", "Volumen del altavoz", "SPK_VOL", "mdi:volume-high", NUMBER),
 	  .min = -30, .max = 120 },
+	{ E("ipv6", "IPv6", "IPv6", "IPV6", "mdi:ip-network-outline", SWITCH) },
+	/* Write only: Home Assistant never gets it back (no state). */
+	{ E("root_pass", "Root password", "Contraseña de root", "ROOT_PASS", "mdi:form-textbox-password", TEXT),
+	  .min = 8, .max = 63 },
 };
 #undef E
 #define NENTS (sizeof ENTS / sizeof ENTS[0])
@@ -742,12 +763,15 @@ static void publish_discovery(void)
 
 	for (size_t i = 0; i < NENTS; i++) {
 		const ent_t *e = &ENTS[i];
-		static const char *plat[] = { "switch", "select", "number" };
+		static const char *plat[] = { "switch", "select", "number", "text" };
 		bprintf(&b, "%s\"%s\":{\"p\":\"%s\",\"name\":\"%s\",\"uniq_id\":\"%s_%s\",\"ic\":\"%s\","
-			"\"stat_t\":\"%s/state\",\"val_tpl\":\"{{value_json.%s}}\",\"cmd_t\":\"%s/set/%s\"",
-			i ? "," : "", e->obj, plat[e->kind], nm(e->en, e->es), C.id, e->obj, e->icon,
-			B, e->obj, B, e->obj);
-		if (e->kind == SELECT) {
+			"\"cmd_t\":\"%s/set/%s\"",
+			i ? "," : "", e->obj, plat[e->kind], nm(e->en, e->es), C.id, e->obj, e->icon, B, e->obj);
+		if (e->kind != TEXT)
+			bprintf(&b, ",\"stat_t\":\"%s/state\",\"val_tpl\":\"{{value_json.%s}}\"", B, e->obj);
+		if (e->kind == TEXT) {
+			bprintf(&b, ",\"mode\":\"password\",\"min\":%d,\"max\":%d", e->min, e->max);
+		} else if (e->kind == SELECT) {
 			bprintf(&b, ",\"options\":[");
 			for (int k = 0; k < 4 && e->values[k]; k++)
 				bprintf(&b, "%s\"%s\"", k ? "," : "", lab(e, k));
@@ -762,6 +786,9 @@ static void publish_discovery(void)
 	bprintf(&b, ",\"restart\":{\"p\":\"button\",\"name\":\"%s\",\"uniq_id\":\"%s_restart\","
 		"\"dev_cla\":\"restart\",\"ent_cat\":\"config\",\"cmd_t\":\"%s/cmd/restart\"}",
 		nm("Restart", "Reiniciar"), C.id, B);
+	bprintf(&b, ",\"check_update\":{\"p\":\"button\",\"name\":\"%s\",\"uniq_id\":\"%s_check_update\","
+		"\"ic\":\"mdi:cloud-refresh\",\"ent_cat\":\"config\",\"cmd_t\":\"%s/cmd/check\"}",
+		nm("Check for updates", "Buscar actualizaciones"), C.id, B);
 
 	static const struct { const char *obj, *en, *es, *extra; } S[] = {
 		{ "wifi", "WiFi signal", "Señal WiFi",
@@ -837,6 +864,20 @@ static void on_set(const char *obj, const char *payload)
 		if (!strcmp(ENTS[i].obj, obj)) e = &ENTS[i];
 	if (!e) return;
 
+	if (e->kind == TEXT) {
+		size_t l = strlen(payload);
+		if ((int)l < e->min || (int)l > e->max) {
+			lg(LOG_WARNING, "E-ajuste: %s refused (length)", e->key);
+			return;
+		}
+		char key[16];
+		scopy(key, sizeof key, e->key);
+		char *argv[] = { CONF_TOOL, "set", key, "-", NULL };
+		/* The value goes by stdin and is never logged. */
+		if (run_in(argv, payload, NULL, 0) != 0) lg(LOG_WARNING, "E-ajuste: %s was not applied", key);
+		return;
+	}
+
 	char val[16];
 	if (e->kind == SWITCH) {
 		int on;
@@ -902,6 +943,16 @@ static void on_publish(const unsigned char *p, size_t len)
 		}
 	} else if (!strncmp(topic, C.base, bl) && !strcmp(topic + bl, "/cmd/update")) {
 		if (!strcmp(payload, "install")) { start_update(); publish_update(); }
+	} else if (!strncmp(topic, C.base, bl) && !strcmp(topic + bl, "/cmd/check")) {
+		/* At most once a minute: GitHub allows 60 unauthenticated asks an hour. */
+		static time_t last_check;
+		time_t now = mono();
+		if (!strcmp(payload, "PRESS") && (!last_check || now - last_check >= 60)) {
+			last_check = now;
+			lg(LOG_NOTICE, "update check asked from Home Assistant");
+			check_latest();
+			publish_update();
+		}
 	}
 }
 

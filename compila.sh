@@ -87,6 +87,9 @@ fi
 echo "server pool.ntp.org iburst" >"$TH/overlay/etc/default/ntp.conf"
 grep -qx '/etc/burbumara.conf' "$TH/overlay/etc/cfg-backup.list" ||
 	echo '/etc/burbumara.conf' >>"$TH/overlay/etc/cfg-backup.list"
+# mdnsd is taken out with the other unused services (burbumara.mk), but its
+# start script comes from this overlay, after the package hooks.
+rm -f "$TH/overlay/etc/init.d/S50mdnsd"
 
 VERSION=$(git -C "$REPO" describe --tags --always --dirty 2>/dev/null || echo dev)
 echo "BurbuMara $VERSION on Thingino $THINGINO_REF for $CAMERA"

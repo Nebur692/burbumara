@@ -55,6 +55,14 @@ mkroot() {
 	EOF
 	# hostname and reboot are busybox applets that would act on THIS machine:
 	# the script under test gets stand-ins that only write down the call.
+	# chpasswd would change THIS machine's root password: its stand-in reads
+	# "user:password" like the real one and keeps it in the root's etc/shadow.
+	printf '#!/bin/sh\nIFS= read -r l || exit 1\necho "chpasswd" >>"$ROOT/calls"\necho "$l" >"$ROOT/etc/shadow"\n' >"$R/bin/chpasswd-stand-in"
+	# killall would reach THIS machine's processes.
+	printf '#!/bin/sh\necho "killall $*" >>"$ROOT/calls"\n' >"$R/bin/killall-stand-in"
+	# IPv6 switches of two interfaces (the real ones are in /proc/sys).
+	for i in all default wlan0; do mkdir -p "$R/proc/ipv6/$i"; echo 0 >"$R/proc/ipv6/$i/disable_ipv6"; done
+	chmod +x "$R/bin/chpasswd-stand-in" "$R/bin/killall-stand-in"
 	for c in hostname-stand-in reboot-stand-in; do
 		printf '#!/bin/sh\necho "%s $*" >>"$ROOT/calls"\n' "${c%-stand-in}" >"$R/bin/$c"
 	done
@@ -66,8 +74,11 @@ mkroot() {
 		-e "s|^MOUNTS=/proc/mounts$|MOUNTS=$R/proc/mounts|" \
 		-e "s|^REBOOT=/sbin/reboot$|REBOOT=$R/bin/reboot-stand-in|" \
 		-e "s|^HOSTNAME_CMD=/bin/hostname$|HOSTNAME_CMD=$R/bin/hostname-stand-in|" \
+		-e "s|^CHPASSWD=/usr/sbin/chpasswd$|CHPASSWD=$R/bin/chpasswd-stand-in|" \
+		-e "s|^IPV6_CONF=/proc/sys/net/ipv6/conf$|IPV6_CONF=$R/proc/ipv6|" \
+		-e "s|killall odhcp6c|$R/bin/killall-stand-in odhcp6c|" \
 		"$FILES/burbumara-conf" >"$R/bin/burbumara-conf"
-	if grep -n -E '=/(sbin|bin|proc|mnt|dev)/' "$R/bin/burbumara-conf"; then
+	if grep -n -E '=/(usr/)?(sbin|bin|proc|mnt|dev)/|killall odhcp6c' "$R/bin/burbumara-conf"; then
 		echo "STOP: a real system path is left in burbumara-conf under test"; exit 3
 	fi
 	sed -e "1s|^#!/bin/sh|#!$R/bin/sh|" \

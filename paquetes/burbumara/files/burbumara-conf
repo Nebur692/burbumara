@@ -3,9 +3,12 @@
 #
 #   burbumara-conf apply <file>     apply a burbumara.conf (first boot, from the SD card)
 #   burbumara-conf set <KEY> <VAL>  change one setting now and keep it (Home Assistant)
+#   burbumara-conf set <KEY> -      the same, the value read from stdin (passwords:
+#                                   never on a command line, where ps shows them)
 #   burbumara-conf state            print every live setting as KEY=VALUE
 #   burbumara-conf early            before the kernel modules load: WiFi country, standby
 #   burbumara-conf rtsp-default     make sure RTSP never keeps a well-known password
+#   burbumara-conf root-default     the same for root (SSH and the web page)
 #   burbumara-conf sd early|late  apply burbumara.conf from the SD card (S10 and S89)
 #   burbumara-conf get <KEY>        print one value saved in /etc/burbumara.conf
 #
@@ -38,7 +41,9 @@ SD_DONE=/etc/burbumara-sd.applied
 REBOOT=/sbin/reboot
 HOSTNAME_CMD=/bin/hostname
 # The settings Home Assistant may change with "set".
-SETTABLE=" STANDBY DAYNIGHT IR_LEDS FLIP MAINS_HZ CODEC_CH0 DETECT_RES MIC MIC_VOL SPEAKER SPK_VOL "
+SETTABLE=" STANDBY DAYNIGHT IR_LEDS FLIP MAINS_HZ CODEC_CH0 DETECT_RES MIC MIC_VOL SPEAKER SPK_VOL IPV6 ROOT_PASS "
+CHPASSWD=/usr/sbin/chpasswd
+IPV6_CONF=/proc/sys/net/ipv6/conf
 
 log() { logger -t "$TAG" "$*"; echo "$TAG: $*" >&2; }
 bad() { log "E-ajuste: $*: ignored"; return 1; }
@@ -139,6 +144,16 @@ apply_key() {
 		save NTP "$v" ;;
 	RTSP_USER) json_user_str rtsp.username "$v" ;;
 	RTSP_PASS) json_user_str rtsp.password "$v"; json_user rtsp.auth_required true; save RTSP_PASS_SET 1 ;;
+	ROOT_PASS) # root: SSH and the web page. The password itself is never saved here.
+		root_ok "$v" || return 1
+		printf 'root:%s\n' "$v" | "$CHPASSWD" >/dev/null 2>&1 || { bad "the root password could not be set"; return 1; }
+		save ROOT_PASS_SET 1; log "root password changed" ;;
+	IPV6) # off by default: every service of the camera answers on IPv4, and a
+		# global IPv6 address would open them to whatever the router lets in.
+		o=$(onoff "$v"); [ -n "$o" ] || { bad "IPV6 must be on or off"; return 1; }
+		save IPV6 "$o"
+		[ "$now" = 1 ] && ipv6_apply "$o"
+		log "IPv6 $o" ;;
 	MQTT_HOST | MQTT_USER | MQTT_PASS) save "$k" "$v" ;;
 	MQTT_PORT)
 		echo "$v" | grep -qE '^[0-9]{1,5}$' || { bad "MQTT_PORT must be a number"; return 1; }
@@ -242,6 +257,24 @@ state() {
 	[ "$(eff audio.spk_enabled)" = false ] && echo SPEAKER=off || echo SPEAKER=on
 	v=$(eff audio.mic_vol); echo "MIC_VOL=${v:-80}"
 	v=$(eff audio.spk_vol); echo "SPK_VOL=${v:-60}"
+	[ "$(val IPV6 "$SAVED" 2>/dev/null)" = on ] && echo IPV6=on || echo IPV6=off
+}
+
+# 8 to 63 characters (what Home Assistant's box sends), and none of the ones
+# that would break the "root:password" line chpasswd reads.
+root_ok() {
+	n=${#1}
+	{ [ "$n" -ge 8 ] && [ "$n" -le 63 ]; } || { bad "ROOT_PASS must have 8 to 63 characters"; return 1; }
+	case "$1" in *[!A-Za-z0-9._,+=@#%^*!?~-]*) bad "ROOT_PASS may only use letters, digits and . _ , + = @ # % ^ * ! ? ~ -"; return 1 ;; esac
+	return 0
+}
+
+# ipv6_apply on|off: every interface, now and the ones that come later.
+ipv6_apply() {
+	[ "$1" = on ] && d=0 || d=1
+	for x in "$IPV6_CONF"/*/disable_ipv6; do [ -w "$x" ] && echo $d >"$x"; done
+	[ $d = 1 ] && killall odhcp6c 2>/dev/null
+	return 0
 }
 
 # A copy for the SD card with every password replaced: the card is easy to lose.
@@ -264,6 +297,8 @@ early() {
 	# at build time) do not start while this flag exists.
 	if [ "$(val STANDBY "$SAVED" 2>/dev/null)" = 1 ]; then mkdir -p "$RUN"; : >"$RUN/standby"
 	else rm -f "$RUN/standby"; fi
+	# Before the network comes up (S36-S41), so no IPv6 address is ever taken.
+	[ "$(val IPV6 "$SAVED" 2>/dev/null)" = on ] && ipv6_apply on || ipv6_apply off
 	return 0
 }
 
@@ -292,6 +327,25 @@ rtsp_default() {
 	save RTSP_PASS_SHOWN 0
 	if [ -d "$1" ]; then rtsp_card "$1"
 	else log "RTSP password generated; no SD card yet: it goes to the card when one is mounted"; fi
+}
+
+# The same for root: Thingino's image has one well-known root password, the
+# same on every camera, for SSH and the web page. Each camera gets its own.
+root_card() {
+	# Never kept anywhere but on the card: its hash is all /etc/shadow has.
+	printf 'ROOT_PASS=%s\r\n' "$2" >"$1/burbumara-root.txt" && sync && save ROOT_PASS_SHOWN 1 &&
+		log "root password generated: see burbumara-root.txt on the SD card"
+}
+root_default() {
+	[ "$(val ROOT_PASS_SET "$SAVED" 2>/dev/null)" = 1 ] && return 0
+	# Not given and no card to leave it on: wait for a boot with a card (or
+	# for Home Assistant), rather than make one nobody could ever read.
+	[ -d "$1" ] || { log "no root password set yet: give ROOT_PASS, or boot once with the SD card in"; return 0; }
+	p=$(random_pass)
+	[ ${#p} -eq 16 ] || { log "E-root: could not make a random password"; return 1; }
+	printf 'root:%s\n' "$p" | "$CHPASSWD" >/dev/null 2>&1 || { log "E-root: the root password could not be set"; return 1; }
+	save ROOT_PASS_SET 1
+	root_card "$1" "$p"
 }
 
 # The SD card. The driver (S09mmc) finds it a moment after loading, and mdev
@@ -332,7 +386,7 @@ sd() {
 		fi
 	fi
 	early
-	if sd_mounted; then rtsp_default "$SD"; else rtsp_default; fi
+	if sd_mounted; then rtsp_default "$SD"; root_default "$SD"; else rtsp_default; root_default; fi
 	if [ "$1" = late ] && [ $applied = 1 ]; then
 		log "settings from the SD card applied late: restarting once so they all take effect"
 		sync; "$REBOOT"
@@ -342,12 +396,14 @@ sd() {
 
 case "$1" in
 	apply) apply_file "$2" ;;
-	set) [ $# -eq 3 ] || { echo "Usage: $0 set <KEY> <VALUE>" >&2; exit 2; }; set_one "$2" "$3" ;;
+	set) [ $# -eq 3 ] || { echo "Usage: $0 set <KEY> <VALUE|->" >&2; exit 2; }
+		if [ "$3" = - ]; then IFS= read -r v || [ -n "$v" ]; set_one "$2" "$v"; else set_one "$2" "$3"; fi ;;
 	state) state ;;
 	redacted) redacted "$2" ;;
 	early) early ;;
 	rtsp-default) rtsp_default "$2" ;;
+	root-default) root_default "$2" ;;
 	sd) case "$2" in early | late) sd "$2" ;; *) echo "Usage: $0 sd early|late" >&2; exit 2 ;; esac ;;
 	get) val "$2" "$SAVED" ;;
-	*) echo "Usage: $0 {apply <file>|set <KEY> <VALUE>|state|redacted <file>|early|rtsp-default [sd-dir]|sd early|late|get <KEY>}" >&2; exit 2 ;;
+	*) echo "Usage: $0 {apply <file>|set <KEY> <VALUE|->|state|redacted <file>|early|rtsp-default [sd-dir]|root-default [sd-dir]|sd early|late|get <KEY>}" >&2; exit 2 ;;
 esac

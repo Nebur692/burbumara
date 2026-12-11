@@ -59,6 +59,12 @@ check "min: random pass on the card"     'grep -q "RTSP_PASS=$p" "$R/sd/burbumar
 check "min: no country file"             '[ ! -e "$R/etc/modprobe.d/burbumara-wifi.conf" ]'
 run "$R" S10burbumara start
 check "min: random pass made only once"  '[ "$(j "$R/etc/prudynt.user.json" rtsp.password)" = "$p" ]'
+rp=$(sed -n 's/^root://p' "$R/etc/shadow")
+check "min: random root pass, 16 chars"  '[ ${#rp} = 16 ] && grep -q "ROOT_PASS=$rp" "$R/sd/burbumara-root.txt"'
+check "min: root pass made only once"    '[ "$(grep -c "^chpasswd$" "$R/calls")" = 1 ]'
+check "min: root pass not kept in conf"  '! grep -q "$rp" "$R/etc/burbumara.conf" && grep -q "^ROOT_PASS_SET=1$" "$R/etc/burbumara.conf"'
+check "min: IPv6 off on every interface" '[ "$(cat "$R"/proc/ipv6/*/disable_ipv6 | tr -d "\n")" = 111 ]'
+check "min: state IPV6=off"              'run "$R" burbumara-conf state; grep -q "^IPV6=off$" "$R/out"'
 
 # 5. Bad values are refused, one by one; good ones in the same file still apply.
 mkroot bad; R=$BASE/bad
@@ -74,6 +80,25 @@ check "bad: good TZ still applied"       '[ "$(cat "$R/etc/timezone")" = Europe/
 mkroot nosd; R=$BASE/nosd; : >"$R/proc/mounts"; rmdir "$R/sd"
 run "$R" S10burbumara start
 check "no card: random rtsp pass set"    '[ "$(j "$R/etc/prudynt.user.json" rtsp.password | wc -c)" = 17 ]'
+check "no card: no root pass nobody sees" '! grep -q chpasswd "$R/calls" && grep -q "no root password set yet" "$R/out"'
+
+# 6b. Access: a root password and IPv6 on from the card; then from Home
+# Assistant, with the password by stdin; bad passwords refused.
+mkroot access; R=$BASE/access
+printf 'WIFI_SSID=casa\nWIFI_PASS=12345678\nROOT_PASS=Raiz.Segura-9\nIPV6=on\n' >"$R/sd/burbumara.conf"
+run "$R" S10burbumara start
+check "access: root pass from the card"  '[ "$(cat "$R/etc/shadow")" = "root:Raiz.Segura-9" ] && [ ! -e "$R/sd/burbumara-root.txt" ]'
+check "access: root pass nowhere else"   '! grep -rq "Raiz.Segura" "$R/etc/burbumara.conf" "$R/sd/burbumara.conf.applied"'
+check "access: IPv6 on kept and applied" 'grep -q "^IPV6=on$" "$R/etc/burbumara.conf" && [ "$(cat "$R"/proc/ipv6/*/disable_ipv6 | tr -d "\n")" = 000 ]'
+run "$R" "echo Otra.Clave-22 | burbumara-conf set ROOT_PASS -"
+check "access: set by stdin"             '[ "$(cat "$R/etc/shadow")" = "root:Otra.Clave-22" ]'
+: >"$R/out"
+for bad in corta "con espacios aqui" "dos:puntos-123" 'comilla"doble1' '$(touch x)abc'; do
+	run "$R" "printf '%s\n' '$bad' | burbumara-conf set ROOT_PASS -"
+done
+check "access: 5 bad passwords refused"  '[ "$(grep -c "E-ajuste" "$R/out")" = 5 ] && [ "$(cat "$R/etc/shadow")" = "root:Otra.Clave-22" ] && [ ! -e "$R/x" ]'
+run "$R" burbumara-conf set IPV6 off
+check "access: IPv6 off now"             '[ "$(cat "$R"/proc/ipv6/*/disable_ipv6 | tr -d "\n")" = 111 ] && grep -q "^killall odhcp6c$" "$R/calls"'
 
 # 7. The file is data, not code: a command in a value is never run.
 mkroot inject; R=$BASE/inject

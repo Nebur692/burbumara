@@ -38,6 +38,16 @@ WIFI_PASS=
 #RTSP_USER=burbumara
 #RTSP_PASS=
 
+# --- Access ---
+# root password (SSH and the camera's web page), 8 to 63 characters: letters,
+# digits and . _ , + = @ # % ^ * ! ? ~ -. Without it the camera makes a random
+# one on the first boot with this card in and writes it to burbumara-root.txt
+# on the card. It can also be changed from Home Assistant.
+#ROOT_PASS=
+# IPv6: off (default) or on. Off, the camera only answers on IPv4, so no
+# IPv6 address can open its services to whatever the router lets in.
+#IPV6=off
+
 # --- Video ---
 # Mains frequency for the anti-flicker filter: 50 (Europe, most of Asia and
 # Africa), 60 (most of the Americas) or off.

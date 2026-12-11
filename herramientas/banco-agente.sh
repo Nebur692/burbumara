@@ -81,10 +81,13 @@ check "online after connecting"         'until_ 10 "[ \"\$(get $T/availability)\
 get $DISC >"$BASE/disc.json"
 check "discovery is valid JSON"         'python3 -c "import json; json.load(open(\"$BASE/disc.json\"))"'
 n=$(python3 -c "import json; print(len(json.load(open('$BASE/disc.json'))['cmps']))" 2>/dev/null)
-check "discovery: 21 entities"           '[ "$n" = 21 ]'
+check "discovery: 24 entities"           '[ "$n" = 24 ]'
 check "discovery: English names"        'grep -q "\"Camera\"" "$BASE/disc.json" && grep -q "\"Day/night\"" "$BASE/disc.json"'
 check "discovery: model and version"    'grep -q "Test camera (T31N)" "$BASE/disc.json" && grep -q "\"sw\":\"0.1.0\"" "$BASE/disc.json"'
-check "discovery: no password in it"    '! grep -qi "pass" "$BASE/disc.json"'
+# The root password box is the only "pass" allowed: write only, never a value.
+check "discovery: no password in it"    'python3 -c "import json; d=json.load(open(\"$BASE/disc.json\")); d[\"cmps\"].pop(\"root_pass\"); print(json.dumps(d))" | grep -qvi pass'
+check "discovery: root box, write only"  'python3 -c "import json,sys; c=json.load(open(\"$BASE/disc.json\"))[\"cmps\"][\"root_pass\"]; sys.exit(not (c[\"p\"]==\"text\" and c[\"mode\"]==\"password\" and \"stat_t\" not in c and c[\"min\"]==8))"'
+check "discovery: IPv6 and check button" 'python3 -c "import json,sys; c=json.load(open(\"$BASE/disc.json\"))[\"cmps\"]; sys.exit(not (c[\"ipv6\"][\"p\"]==\"switch\" and c[\"check_update\"][\"p\"]==\"button\"))"'
 
 # 2. State, from the real burbumara-conf and the image's prudynt.json.
 check "state: camera ON"                '[ "$(field $T/state camera)" = ON ]'
@@ -111,6 +114,18 @@ check "switch: flip ON"                 'until_ 10 "[ \"\$(field $T/state flip)\
 put $T/set/nothing ON; put $T/set/flip maybe; sleep 1
 check "unknown entity / payload ignored" '[ "$(field $T/state flip)" = ON ]'
 
+# 3b. Access from Home Assistant: IPv6 and the root password (by stdin).
+check "state: IPv6 OFF by default"      '[ "$(field $T/state ipv6)" = OFF ]'
+put $T/set/ipv6 ON
+check "switch: IPv6 ON"                 'until_ 10 "[ \"\$(field $T/state ipv6)\" = ON ]"'
+put $T/set/ipv6 OFF
+check "switch: IPv6 OFF again"          'until_ 10 "[ \"\$(field $T/state ipv6)\" = OFF ]"'
+put $T/set/root_pass Desde.HA-123
+check "root pass: set from HA"          'until_ 10 "[ \"\$(cat $R/etc/shadow 2>/dev/null)\" = root:Desde.HA-123 ]"'
+put $T/set/root_pass corta; put $T/set/root_pass "con espacios dentro"; sleep 1
+check "root pass: bad ones refused"     '[ "$(cat $R/etc/shadow)" = root:Desde.HA-123 ]'
+check "root pass: never published"      '! mosquitto_sub -p $PORT -t "$T/#" -W 2 2>/dev/null | grep -q "Desde.HA"'
+
 # 4. The Camera switch: standby.
 : >"$R/calls"
 put $T/set/camera OFF
@@ -130,6 +145,12 @@ put $T/cmd/restart PRESS; put $T/set/mic_vol 33
 check "update: restart and settings ignored meanwhile" 'until_ 10 "[ \"\$(field $T/update in_progress)\" = False ]" && ! grep -q "^reboot$" "$R/calls" && [ "$(field $T/state mic_vol)" = 55 ]'
 check "update: failed one clears"       'until_ 10 "[ \"\$(field $T/update in_progress)\" = False ]"'
 check "update: failure shown with code"  'until_ 10 "field $T/update release_summary | grep -q \"damaged.*042-001-141-065\""'
+printf '{"tag_name": "v0.3.0", "name": "BurbuMara 0.3.0"}' >"$R/latest.json"
+put $T/cmd/check PRESS
+check "check button: new latest at once" 'until_ 10 "[ \"\$(field $T/update latest_version)\" = 0.3.0 ]"'
+printf '{"tag_name": "v0.4.0", "name": "BurbuMara 0.4.0"}' >"$R/latest.json"
+put $T/cmd/check PRESS; sleep 2
+check "check button: once a minute"     '[ "$(field $T/update latest_version)" = 0.3.0 ]'
 put $T/cmd/restart PRESS
 check "restart: reboot asked"           'until_ 5 "grep -q \"^reboot$\" \"$R/calls\""'
 
