@@ -121,5 +121,61 @@ check "mac: factory address set"         '[ "$(j "$R/etc/thingino.json" wlan.mac
 printf 'WIFI_MAC=E5:AA:EC:12:34:56\n' >"$R/sd/burbumara.conf"; run "$R" S10burbumara start
 check "mac: multicast refused"           '[ "$(j "$R/etc/thingino.json" wlan.mac)" = e4:aa:ec:12:34:56 ] && grep -q "E-ajuste: WIFI_MAC" "$R/out"'
 check "mac: not settable from HA"        '[ "$(env -i ROOT="$R" PATH="$R/bin" "$R/bin/sh" -c "burbumara-conf set WIFI_MAC e4:aa:ec:00:00:01" >/dev/null 2>&1; echo $?)" = 2 ]'
+
+# 10. The clock and the name, the Thingino way: timectl as the user's choice
+# (DHCP may not replace it), the name in effect at once; numbers as text.
+mkroot clock; R=$BASE/clock
+printf 'HOSTNAME=cam-door\nTZ=Europe/Madrid\nNTP=a.example\nRTSP_USER=0042\nRTSP_PASS=012345\n' >"$R/sd/burbumara.conf"
+run "$R" S10burbumara start
+check "clock: timezone via timectl, user" 'grep -q "^timectl set-timezone Europe/Madrid --source user$" "$R/calls" && [ "$(cat "$R/etc/timezone")" = Europe/Madrid ]'
+printf 'TZ=Mars/Base\n' >"$R/sd/burbumara.conf"; run "$R" S10burbumara start
+check "clock: unknown timezone refused"  'grep -q "E-ajuste: TZ Mars/Base is not a known time zone" "$R/out" && grep -q "^TZ=Europe/Madrid$" "$R/etc/burbumara.conf"'
+check "clock: ntp via timectl, user"     'grep -q "^timectl set-ntp a.example --source user$" "$R/calls"'
+check "name: in effect at once"          'grep -q "^hostname -F $R/etc/hostname$" "$R/calls"'
+check "rtsp: digits kept as text"        'grep -q "\"password\": \"012345\"" "$R/etc/prudynt.user.json" && grep -q "\"username\": \"0042\"" "$R/etc/prudynt.user.json"'
+
+# 11. A card that is mounted late: S10 waits for it while the device is there.
+mkroot late; R=$BASE/late; : >"$R/proc/mounts"; : >"$R/dev/mmcblk0"
+printf 'HOSTNAME=cam-late\n' >"$R/sd/burbumara.conf"
+( sleep 2; echo "/dev/mmcblk0p1 $R/sd vfat rw 0 0" >"$R/proc/mounts" ) &
+run "$R" S10burbumara start; wait
+check "late mount: S10 waited, applied"  '[ "$(cat "$R/etc/hostname")" = cam-late ] && [ ! -e "$R/sd/burbumara.conf" ]'
+check "late mount: no restart at S10"    '! grep -q "^reboot" "$R/calls"'
+
+# 12. Missed by S10 (no card device yet): S89 applies it and restarts ONCE.
+mkroot second; R=$BASE/second; : >"$R/proc/mounts"
+printf 'HOSTNAME=cam-second\n' >"$R/sd/burbumara.conf"
+run "$R" S10burbumara start
+check "missed: nothing applied at S10"   '[ ! -e "$R/etc/hostname" ] && [ -e "$R/sd/burbumara.conf" ]'
+check "missed: random rtsp, not shown"   'grep -q "^RTSP_PASS_SHOWN=0$" "$R/etc/burbumara.conf" && [ ! -e "$R/sd/burbumara-rtsp.txt" ]'
+: >"$R/dev/mmcblk0"; echo "/dev/mmcblk0p1 $R/sd vfat rw 0 0" >"$R/proc/mounts"
+run "$R" burbumara-conf sd late
+check "second look: applied"             '[ "$(cat "$R/etc/hostname")" = cam-second ] && [ ! -e "$R/sd/burbumara.conf" ]'
+check "second look: restarted once"      '[ "$(grep -c "^reboot" "$R/calls")" = 1 ]'
+p=$(j "$R/etc/prudynt.user.json" rtsp.password)
+check "second look: rtsp pass handed"    '[ ${#p} = 16 ] && grep -q "RTSP_PASS=$p" "$R/sd/burbumara-rtsp.txt" && grep -q "^RTSP_PASS_SHOWN=1$" "$R/etc/burbumara.conf"'
+run "$R" burbumara-conf sd late
+check "second look: no more restarts"    '[ "$(grep -c "^reboot" "$R/calls")" = 1 ]'
+
+# 13. A card that cannot be written: applied, restarted once, never in a loop.
+mkroot ro; R=$BASE/ro; : >"$R/proc/mounts"
+printf 'HOSTNAME=cam-ro\n' >"$R/sd/burbumara.conf"
+mkdir "$R/sd/burbumara.conf.applied"    # the redacted copy cannot be written: the file stays
+run "$R" S10burbumara start             # no card device yet: missed
+: >"$R/dev/mmcblk0"; echo "/dev/mmcblk0p1 $R/sd vfat rw 0 0" >"$R/proc/mounts"
+run "$R" burbumara-conf sd late; run "$R" burbumara-conf sd late; run "$R" burbumara-conf sd early
+check "read-only: applied"               '[ "$(cat "$R/etc/hostname")" = cam-ro ]'
+check "read-only: restarted only once"   '[ "$(grep -c "^reboot" "$R/calls")" = 1 ]'
+check "read-only: logged with E-sd"      'grep -q "E-sd: burbumara.conf was already applied" "$R/out"'
+printf 'HOSTNAME=cam-ro2\n' >"$R/sd/burbumara.conf"   # a NEW file is applied again
+run "$R" burbumara-conf sd early
+check "read-only: a new file applies"    '[ "$(cat "$R/etc/hostname")" = cam-ro2 ]'
+
+# 14. The same file put back on purpose, after the first was removed: applied.
+mkroot again; R=$BASE/again
+printf 'HOSTNAME=cam-again\n' >"$R/sd/burbumara.conf"; run "$R" S10burbumara start
+echo other >"$R/etc/hostname"
+printf 'HOSTNAME=cam-again\n' >"$R/sd/burbumara.conf"; run "$R" S10burbumara start
+check "same file again: applied again"   '[ "$(cat "$R/etc/hostname")" = cam-again ]'
 echo "---"; [ $fails = 0 ] && echo "ALL OK" || echo "$fails FAILED"
 [ $fails = 0 ]

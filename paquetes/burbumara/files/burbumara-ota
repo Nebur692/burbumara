@@ -180,8 +180,9 @@ stage2() {
 		"$W/bin/reboot" -f
 		exit 0
 	fi
-	# The partitions may be half written: do NOT restart into them. The
-	# network and SSH are still up; recovery is the SD card (see the README).
+	# The partitions may be half written: do NOT restart into them. While
+	# the old pages last, the network and SSH may still answer; the way back
+	# is the SD card (see the README).
 	echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) error 042-001-141-500 flash write failed: recover with the SD card" >"$LAST"
 	logger -t burbumara-ota "E-ota 042-001-141-500: flash write failed after 3 tries: recover with the SD card"
 	[ -n "$wd" ] && kill "$wd" 2>/dev/null   # the applet disarms the timer on TERM

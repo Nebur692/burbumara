@@ -15,16 +15,16 @@ IMAGE=busybox:1.36
 SIZE=16777216
 FAILS=0; CASES=0
 
-# case <name> <expected OK|FAIL> <flashcp mode ok|bad-once|bad> <sensor> <image: good|corrupt|missing>
+# case <name> <expected OK|FAIL> <flashcp mode ok|bad-once|bad> <sensor> <image: good|corrupt|missing> [mtd1 size, hex]
 case_() {
-	local name=$1 want=$2 mode=$3 sensor=$4 img=$5
+	local name=$1 want=$2 mode=$3 sensor=$4 img=$5 mtd=${6:-01000000}
 	local d="$BASE/$name" n="prueba-burbumara-$$-$name"
 	CASES=$((CASES + 1))
 	mkdir -p "$d/r/sdcard" "$d/r/sbin" "$d/r/proc/jz/sinfo" "$d/r/tmp"
 	head -c $SIZE /dev/urandom >"$d/r/mtd1"
 	cp "$d/r/mtd1" "$d/original.bin"
 	echo "sensor :$sensor" >"$d/r/proc/jz/sinfo/info"
-	echo 'mtd1: 01000000 00008000 "all"' >"$d/r/proc/mtd"
+	echo "mtd1: $mtd 00008000 \"all\"" >"$d/r/proc/mtd"
 	printf '#!/bin/sh\necho t31n\n' >"$d/r/sbin/soc"; chmod +x "$d/r/sbin/soc"
 	echo "flasher start" >"$d/r/tmp/flasher.log"
 	: >"$d/r/sdcard/factory_t31_ZMC6tiIDQN"
@@ -69,7 +69,7 @@ case_() {
 	[ -e "$d/r/sdcard/factory_t31_ZMC6tiIDQN" ] && { ok=0; why="$why not disarmed;"; }
 	if grep -q "not found" "$d/r/tmp/flasher.log"; then ok=0; why="$why missing applet;"; fi
 	local backup="$d/r/sdcard/burbumara/xiaomi_mjsxj03hl_t31n_${sensor}.bin"
-	if [ "$sensor" = jxq03p ]; then
+	if [ "$sensor" = jxq03p ] && [ "$mtd" = 01000000 ]; then
 		cmp -s "$d/original.bin" "$backup" || { ok=0; why="$why backup differs from the original flash;"; }
 	fi
 	if [ "$want" = OK ]; then
@@ -91,6 +91,7 @@ case_ write-fails     FAIL bad      jxq03p good
 case_ wrong-sensor    FAIL ok       jxq03  good
 case_ corrupt-image   FAIL ok       jxq03p corrupt
 case_ no-image        FAIL ok       jxq03p missing
+case_ small-flash     FAIL ok       jxq03p good    00800000
 echo "$FAILS failure(s) in $CASES cases"
 rm -r -- "${BASE:?}"
 [ "$(docker ps -aq --filter label=prueba=burbumara-banco | wc -l)" = 0 ] || echo "  ! test containers left"

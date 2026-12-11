@@ -37,9 +37,39 @@ mkroot() {
 	: >"$R/calls"
 	# The image's own prudynt settings, under the user layer.
 	cp "$REPO/capa/xiaomi_mjsxj03hl_t31n_jxq03p_rtl8189ftv/prudynt.json" "$R/etc/prudynt.json"
+	# timectl stand-in, as strict as Thingino's: a time zone it does not know
+	# is refused; it records the call and writes what the real one writes.
+	cat >"$R/bin/timectl" <<-'EOF'
+	#!/bin/sh
+	echo "timectl $*" >>"$ROOT/calls"
+	cmd=$1; shift
+	case "$cmd" in
+	set-timezone)
+		case "$1" in Europe/Madrid | Europe/Paris | Etc/UTC) ;; *) exit 1 ;; esac
+		echo "$1" >"$ROOT/etc/timezone" ;;
+	set-ntp)
+		: >"$ROOT/etc/default/ntp.conf"
+		for s in "$@"; do case "$s" in --source | user) ;; *) echo "server $s iburst" >>"$ROOT/etc/default/ntp.conf" ;; esac; done ;;
+	*) exit 1 ;;
+	esac
+	EOF
+	# hostname and reboot are busybox applets that would act on THIS machine:
+	# the script under test gets stand-ins that only write down the call.
+	for c in hostname-stand-in reboot-stand-in; do
+		printf '#!/bin/sh\necho "%s $*" >>"$ROOT/calls"\n' "${c%-stand-in}" >"$R/bin/$c"
+	done
+	chmod +x "$R/bin/timectl" "$R/bin/hostname-stand-in" "$R/bin/reboot-stand-in"
+	mkdir -p "$R/dev"
 	# Both scripts run under the root's busybox ash, like on the camera.
 	sed -e "1s|^#!/bin/sh|#!$R/bin/sh|" -e "s|/etc/|$R/etc/|g" -e "s|/run/|$R/run/|g" \
+		-e "s|^SD=/mnt/mmcblk0p1$|SD=$R/sd|" -e "s|^SD_DEV=/dev/mmcblk0$|SD_DEV=$R/dev/mmcblk0|" \
+		-e "s|^MOUNTS=/proc/mounts$|MOUNTS=$R/proc/mounts|" \
+		-e "s|^REBOOT=/sbin/reboot$|REBOOT=$R/bin/reboot-stand-in|" \
+		-e "s|^HOSTNAME_CMD=/bin/hostname$|HOSTNAME_CMD=$R/bin/hostname-stand-in|" \
 		"$FILES/burbumara-conf" >"$R/bin/burbumara-conf"
+	if grep -n -E '=/(sbin|bin|proc|mnt|dev)/' "$R/bin/burbumara-conf"; then
+		echo "STOP: a real system path is left in burbumara-conf under test"; exit 3
+	fi
 	sed -e "1s|^#!/bin/sh|#!$R/bin/sh|" \
 		-e "s|SD=/mnt/mmcblk0p1|SD=$R/sd|" -e "s|/proc/mounts|$R/proc/mounts|g" \
 		-e 's|echo -c [0-9]* -e |echo |; s|echo -c [0-9]* |echo |' \

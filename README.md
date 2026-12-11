@@ -24,7 +24,7 @@ diagnostics, and a *Firmware* update entity.
 **Updates.** The *Firmware* entity offers each new GitHub release. An update only rewrites the kernel and the system: the
 bootloader and the settings are never touched. Nothing is written until the release's signature, the camera model, the
 checksums and the free memory have been checked; each part is read back after writing. If writing ever failed, the camera
-stays on (network and SSH up) and is recovered with the full image on the microSD card, like a first install. The
+does not restart on its own (so it never boots a half-written system) and is recovered with the full image on the microSD card, like a first install. The
 result of the last update is shown in the summary of the *Firmware* entity, in plain words and with an error code when it
 failed.
 
@@ -55,7 +55,7 @@ altavoz, reinicio, diagnóstico y una entidad de actualización *Firmware*.
 **Actualizaciones.** La entidad *Firmware* ofrece cada publicación nueva de GitHub. Una actualización solo regraba el núcleo y
 el sistema: el cargador de arranque y los ajustes no se tocan nunca. No se escribe nada hasta comprobar la firma de la
 publicación, el modelo de la cámara, las sumas de control y la memoria libre; cada parte se relee después de grabarla. Si
-alguna vez fallara la grabación, la cámara sigue encendida (con red y SSH) y se recupera con la imagen completa en la
+alguna vez fallara la grabación, la cámara no se reinicia sola (para no arrancar un sistema a medio escribir) y se recupera con la imagen completa en la
 microSD, como en la primera instalación. El resultado de la última actualización se ve en el
 resumen de la entidad *Firmware*, explicado y con un código de error si falló.
 

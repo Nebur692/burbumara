@@ -37,6 +37,7 @@ define BURBUMARA_INSTALL_TARGET_CMDS
 	$(INSTALL) -D -m 0755 $(@D)/files/burbumara-conf $(TARGET_DIR)/usr/sbin/burbumara-conf
 	$(INSTALL) -D -m 0755 $(@D)/files/S33burbumara-vigia $(TARGET_DIR)/etc/init.d/S33burbumara-vigia
 	$(INSTALL) -D -m 0755 $(@D)/files/burbumara-vigia $(TARGET_DIR)/usr/sbin/burbumara-vigia
+	$(INSTALL) -D -m 0755 $(@D)/files/S89burbumara-sd $(TARGET_DIR)/etc/init.d/S89burbumara-sd
 	$(INSTALL) -D -m 0755 $(@D)/files/S92burbumara-agente $(TARGET_DIR)/etc/init.d/S92burbumara-agente
 	$(INSTALL) -D -m 0755 $(@D)/burbumara-agente $(TARGET_DIR)/usr/sbin/burbumara-agente
 	$(INSTALL) -D -m 0755 $(@D)/burbumara-firma $(TARGET_DIR)/usr/sbin/burbumara-firma

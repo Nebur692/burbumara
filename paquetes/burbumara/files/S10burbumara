@@ -3,41 +3,15 @@
 # streamer (S31), so the WiFi country and the video settings apply this boot.
 #
 # If the SD card holds burbumara.conf: apply it, then replace it with
-# burbumara.conf.applied where every password is blanked out.
+# burbumara.conf.applied where every password is blanked out. The card is
+# waited for (see "sd" in burbumara-conf); S89burbumara-sd looks again later.
 #
 # BurbuMara (c) Nebur692 - GPL-2.0
 
-SD=/mnt/mmcblk0p1
-CONF=$SD/burbumara.conf
-
-wait_sd() {
-	# mdev mounts the card on its own; give it a few seconds at boot.
-	n=0
-	while [ $n -lt 10 ]; do
-		grep -q " $SD " /proc/mounts && return 0
-		[ -b /dev/mmcblk0p1 ] || [ -b /dev/mmcblk0 ] || return 1
-		sleep 0.5; n=$((n + 1))
-	done
-	return 1
-}
-
-start() {
-	echo -c 15 "BurbuMara settings"
-	if wait_sd && [ -f "$CONF" ]; then
-		echo -c 240 -e "- Applying burbumara.conf from the SD card"
-		if burbumara-conf apply "$CONF"; then
-			burbumara-conf redacted "$CONF" >"$SD/burbumara.conf.applied" &&
-				rm -f "$CONF"
-			sync
-		fi
-	fi
-	burbumara-conf early
-	if grep -q " $SD " /proc/mounts; then burbumara-conf rtsp-default "$SD"
-	else burbumara-conf rtsp-default; fi
-}
-
 case "$1" in
-	start) start ;;
+	start)
+		echo -c 15 "BurbuMara settings"
+		burbumara-conf sd early ;;
 	stop | restart) true ;;
 	*) echo "Usage: $0 {start|stop|restart}"; exit 1 ;;
 esac

@@ -70,6 +70,12 @@ if [ "$SOC" != "t31n" ] || [ "$SENSOR" != "jxq03p" ]; then
 	finish
 fi
 
+# The whole flash must be ONE device of 16 MiB: the image is written from byte 0.
+if ! grep -q '^mtd1: 01000000 ' /proc/mtd; then
+	result "RESULT: FAIL (mtd1 is not the whole 16 MiB flash on this flasher; nothing written)"
+	finish
+fi
+
 # 3. Backup, read twice.
 NAME="xiaomi_mjsxj03hl_${SOC}_${SENSOR}.bin"
 COPY="$R/$NAME"

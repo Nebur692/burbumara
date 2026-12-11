@@ -10,7 +10,10 @@
 #   - 3 video restarts within 10 min: reboot the camera, at most 3 times in
 #     6 h (the brake); past that, keep restarting the video every 5 min.
 #   - a new prudynt process at night: put its ISP back in night mode.
-#   - standby (/run/burbumara/standby) or the WiFi setup portal: do nothing.
+#   - standby (/run/burbumara/standby) or the WiFi setup portal: do nothing
+#     about the video.
+#   - every minute: the Home Assistant link is running (when MQTT_HOST is
+#     set), standby or not; never while a firmware update runs.
 #
 # BurbuMara (c) Nebur692 - GPL-2.0
 
@@ -26,6 +29,11 @@ QUIET_AFTER=21600       # 6 h of uptime: the reboot brake starts over
 BRAKED_RETRY=${VIGIA_BRAKED_RETRY:-300} # with the brake on, retry the video every 5 min
 STATE=/run/burbumara
 MODE_FILE=/run/thingino/daynight_mode
+AGENT_PID=/run/burbumara-agente.pid
+AGENT_INIT=/etc/init.d/S92burbumara-agente
+OTA_LOCK=/run/burbumara/ota.lock
+CONF=/etc/burbumara.conf
+AGENT_EVERY=6           # 6 x 10 s
 
 log() { logger -t "$TAG" "$*"; }
 uptime_s() { cut -d. -f1 /proc/uptime; }
@@ -50,10 +58,24 @@ reboots_used() {
 
 mkdir -p "$STATE"
 : >"$STATE/restarts"
-s0=0; s1=0; dead=0; last_braked=0; synced_pid=""
+s0=0; s1=0; dead=0; last_braked=0; synced_pid=""; tick=0
+
+# The Home Assistant link: back up if it died (a crash must not leave the
+# camera "unavailable" in HA until the next reboot).
+check_agent() {
+	grep -q '^MQTT_HOST=.' "$CONF" 2>/dev/null || return 0
+	[ -e "$OTA_LOCK" ] && return 0
+	p=$(cat "$AGENT_PID" 2>/dev/null)
+	[ -n "$p" ] && kill -0 "$p" 2>/dev/null && return 0
+	log "E-mqtt: the Home Assistant link is not running: starting it again"
+	"$AGENT_INIT" restart >/dev/null 2>&1
+}
 
 while true; do
 	sleep "$INTERVAL"
+
+	tick=$((tick + 1))
+	[ $((tick % AGENT_EVERY)) = 0 ] && check_agent
 
 	# A long healthy run clears the reboot brake.
 	[ "$(uptime_s)" -gt $QUIET_AFTER ] && [ -s "$REBOOT_LOG" ] && rm -f "$REBOOT_LOG"

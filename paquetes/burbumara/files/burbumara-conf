@@ -6,6 +6,7 @@
 #   burbumara-conf state            print every live setting as KEY=VALUE
 #   burbumara-conf early            before the kernel modules load: WiFi country, standby
 #   burbumara-conf rtsp-default     make sure RTSP never keeps a well-known password
+#   burbumara-conf sd early|late  apply burbumara.conf from the SD card (S10 and S89)
 #   burbumara-conf get <KEY>        print one value saved in /etc/burbumara.conf
 #
 # Where each setting lives (so there is a single truth for each one):
@@ -28,6 +29,14 @@ MODE_FILE=/run/thingino/daynight_mode
 WIFI_MODULE=8189fs
 WIFI_OPTIONS=/etc/modprobe.d/burbumara-wifi.conf
 TAG=burbumara
+# The SD card: mdev mounts its first partition here once the driver finds it.
+SD=/mnt/mmcblk0p1
+SD_DEV=/dev/mmcblk0
+MOUNTS=/proc/mounts
+# Fingerprint of the last burbumara.conf applied, in case the card is read-only.
+SD_DONE=/etc/burbumara-sd.applied
+REBOOT=/sbin/reboot
+HOSTNAME_CMD=/bin/hostname
 # The settings Home Assistant may change with "set".
 SETTABLE=" STANDBY DAYNIGHT IR_LEDS FLIP MAINS_HZ CODEC_CH0 DETECT_RES MIC MIC_VOL SPEAKER SPK_VOL "
 
@@ -53,6 +62,21 @@ save() {
 json_user() { # prudynt user layer: key value
 	[ -s "$PRUDYNT_USER" ] || echo '{}' >"$PRUDYNT_USER"
 	jct "$PRUDYNT_USER" set "$1" "$2" >/dev/null 2>&1 || log "E-ajuste: could not set $1"
+}
+# A text value in prudynt's user layer. "jct set" guesses the type, and would
+# turn a password like 012345 into the number 12345: merge a JSON string instead.
+json_user_str() { # key value
+	[ -s "$PRUDYNT_USER" ] || echo '{}' >"$PRUDYNT_USER"
+	o="\"$(printf '%s' "$2" | tr -d '\000-\037' | sed 's/\\/\\\\/g; s/"/\\"/g')\""
+	k=$1
+	while :; do
+		last=${k##*.}; o="{\"$last\":$o}"
+		[ "$k" = "$last" ] && break
+		k=${k%.*}
+	done
+	printf '%s\n' "$o" >"$PRUDYNT_USER.in"
+	jct "$PRUDYNT_USER" import "$PRUDYNT_USER.in" >/dev/null 2>&1 || log "E-ajuste: could not set $1"
+	rm -f "$PRUDYNT_USER.in"
 }
 json_th() { # daynightd settings: key value
 	jct "$THINGINO_JSON" set "$1" "$2" >/dev/null 2>&1 || log "E-ajuste: could not set $1"
@@ -97,17 +121,24 @@ apply_key() {
 	HOSTNAME)
 		echo "$v" | grep -qE '^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$' ||
 			{ bad "HOSTNAME may only use letters, digits and '-'"; return 1; }
-		echo "$v" >/etc/hostname; save HOSTNAME "$v" ;;
-	TZ)
+		echo "$v" >/etc/hostname; save HOSTNAME "$v"
+		# In effect now, not only from the next boot: S04hostname already ran
+		# (first boot: the DHCP request would carry the generated name).
+		"$HOSTNAME_CMD" -F /etc/hostname 2>/dev/null; svc S04hostname start ;;
+	TZ) # through timectl, Thingino's one gate for the clock: as the user's
+		# choice, so a timezone sent by the router's DHCP does not replace it.
 		echo "$v" | grep -qE '^[A-Za-z0-9_+/-]+$' || { bad "TZ must be a name like Europe/Madrid"; return 1; }
-		echo "$v" >/etc/timezone; save TZ "$v" ;;
+		timectl set-timezone "$v" --source user >/dev/null 2>&1 ||
+			{ bad "TZ $v is not a known time zone"; return 1; }
+		save TZ "$v" ;;
 	NTP)
 		echo "$v" | grep -qE '^[A-Za-z0-9.,:-]+$' || { bad "NTP must be host names separated by commas"; return 1; }
-		: >/etc/default/ntp.conf
-		for s in $(echo "$v" | tr ',' ' '); do echo "server $s iburst" >>/etc/default/ntp.conf; done
+		# shellcheck disable=SC2046 # one argument per server
+		timectl set-ntp $(echo "$v" | tr ',' ' ') --source user >/dev/null 2>&1 ||
+			{ bad "NTP servers $v could not be set"; return 1; }
 		save NTP "$v" ;;
-	RTSP_USER) json_user rtsp.username "$v" ;;
-	RTSP_PASS) json_user rtsp.password "$v"; json_user rtsp.auth_required true; save RTSP_PASS_SET 1 ;;
+	RTSP_USER) json_user_str rtsp.username "$v" ;;
+	RTSP_PASS) json_user_str rtsp.password "$v"; json_user rtsp.auth_required true; save RTSP_PASS_SET 1 ;;
 	MQTT_HOST | MQTT_USER | MQTT_PASS) save "$k" "$v" ;;
 	MQTT_PORT)
 		echo "$v" | grep -qE '^[0-9]{1,5}$' || { bad "MQTT_PORT must be a number"; return 1; }
@@ -241,21 +272,72 @@ early() {
 random_pass() {
 	tr -dc 'A-Za-z0-9' </dev/urandom 2>/dev/null | head -c 16
 }
+rtsp_card() { # rtsp_card <dir>: leave the generated user and password on the card
+	printf 'RTSP_USER=%s\r\nRTSP_PASS=%s\r\n' "$(eff rtsp.username)" "$(eff rtsp.password)" \
+		>"$1/burbumara-rtsp.txt" && sync && save RTSP_PASS_SHOWN 1 &&
+		log "RTSP password generated: see burbumara-rtsp.txt on the SD card"
+}
 rtsp_default() {
-	[ "$(val RTSP_PASS_SET "$SAVED" 2>/dev/null)" = 1 ] && return 0
+	if [ "$(val RTSP_PASS_SET "$SAVED" 2>/dev/null)" = 1 ]; then
+		# Made while no card was mounted: hand it over as soon as one is.
+		[ "$(val RTSP_PASS_SHOWN "$SAVED" 2>/dev/null)" = 0 ] && [ -d "$1" ] && rtsp_card "$1"
+		return 0
+	fi
 	p=$(random_pass)
 	[ ${#p} -eq 16 ] || { log "E-rtsp: could not make a random password"; return 1; }
-	json_user rtsp.username burbumara
-	json_user rtsp.password "$p"
+	json_user_str rtsp.username burbumara
+	json_user_str rtsp.password "$p"
 	json_user rtsp.auth_required true
 	save RTSP_PASS_SET 1
-	if [ -d "$1" ]; then
-		printf 'RTSP_USER=burbumara\r\nRTSP_PASS=%s\r\n' "$p" >"$1/burbumara-rtsp.txt"
-		sync
-		log "RTSP password generated: see burbumara-rtsp.txt on the SD card"
-	else
-		log "RTSP password generated; no SD card to write it to (set RTSP_PASS in burbumara.conf)"
+	save RTSP_PASS_SHOWN 0
+	if [ -d "$1" ]; then rtsp_card "$1"
+	else log "RTSP password generated; no SD card yet: it goes to the card when one is mounted"; fi
+}
+
+# The SD card. The driver (S09mmc) finds it a moment after loading, and mdev
+# runs fsck before mounting it, so it may not be mounted yet when S10 runs.
+sd_mounted() { grep -q " $SD " "$MOUNTS" 2>/dev/null; }
+sd_wait() { # sd_wait <half-seconds to wait for a card to appear at all>
+	n=0
+	while [ $n -lt 60 ]; do                      # 30 s for fsck and mount
+		sd_mounted && return 0
+		[ $n -ge "$1" ] && [ ! -e "$SD_DEV" ] && return 1   # no card
+		sleep 0.5; n=$((n + 1))
+	done
+	log "E-sd: there is an SD card but it was not mounted after 30 s"
+	return 1
+}
+
+# sd early|late: apply burbumara.conf from the card. S10 (early) waits for the
+# card; S89 (late) looks again and, if it only finds the file then, restarts
+# the camera once so that every setting is in effect from the start.
+sd() {
+	applied=0
+	if [ "$1" = early ]; then sd_wait 6; else sd_wait 0; fi
+	f=$SD/burbumara.conf
+	if sd_mounted && [ -f "$f" ]; then
+		h=$(sha256sum "$f" | cut -d' ' -f1)
+		if [ "$h" = "$(cat "$SD_DONE" 2>/dev/null)" ]; then
+			# Applied before, but the card would not let it be removed.
+			log "E-sd: burbumara.conf was already applied and could not be removed from the card"
+		else
+			log "applying burbumara.conf from the SD card ($1 boot)"
+			apply_file "$f"
+			redacted "$f" >"$SD/burbumara.conf.applied" && rm -f "$f"
+			sync
+			# Only a file that stays on the card is remembered (so a late look
+			# does not restart for it again); one removed may come back on purpose.
+			if [ -e "$f" ]; then echo "$h" >"$SD_DONE"; else rm -f "$SD_DONE"; fi
+			applied=1
+		fi
 	fi
+	early
+	if sd_mounted; then rtsp_default "$SD"; else rtsp_default; fi
+	if [ "$1" = late ] && [ $applied = 1 ]; then
+		log "settings from the SD card applied late: restarting once so they all take effect"
+		sync; "$REBOOT"
+	fi
+	return 0
 }
 
 case "$1" in
@@ -265,6 +347,7 @@ case "$1" in
 	redacted) redacted "$2" ;;
 	early) early ;;
 	rtsp-default) rtsp_default "$2" ;;
+	sd) case "$2" in early | late) sd "$2" ;; *) echo "Usage: $0 sd early|late" >&2; exit 2 ;; esac ;;
 	get) val "$2" "$SAVED" ;;
-	*) echo "Usage: $0 {apply <file>|set <KEY> <VALUE>|state|redacted <file>|early|rtsp-default [sd-dir]|get <KEY>}" >&2; exit 2 ;;
+	*) echo "Usage: $0 {apply <file>|set <KEY> <VALUE>|state|redacted <file>|early|rtsp-default [sd-dir]|sd early|late|get <KEY>}" >&2; exit 2 ;;
 esac

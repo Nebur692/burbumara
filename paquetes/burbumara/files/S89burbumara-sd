@@ -1,0 +1,18 @@
+#!/bin/sh
+# BurbuMara: a second look at the SD card, late in the boot.
+#
+# S10burbumara reads burbumara.conf early, but a slow card may not be mounted
+# by then. If the file is only found now, it is applied and the camera
+# restarts once, so that every setting (WiFi, country, name) is in effect
+# from the start. With a card that cannot be written, it restarts only once.
+#
+# BurbuMara (c) Nebur692 - GPL-2.0
+
+case "$1" in
+	start)
+		echo -c 15 "BurbuMara: SD card settings, second look"
+		burbumara-conf sd late ;;
+	stop | restart) true ;;
+	*) echo "Usage: $0 {start|stop|restart}"; exit 1 ;;
+esac
+exit 0
