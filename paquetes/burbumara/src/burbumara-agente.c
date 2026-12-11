@@ -58,6 +58,9 @@
 #ifndef CONF_TOOL
 #define CONF_TOOL     "/usr/sbin/burbumara-conf"
 #endif
+#ifndef MEMINFO_FILE
+#define MEMINFO_FILE  "/proc/meminfo"
+#endif
 #ifndef OTA_LAST
 #define OTA_LAST      "/etc/burbumara-ota.last"
 #endif
@@ -164,6 +167,16 @@ static int read_file(const char *path, char *out, size_t size)
 	if (n < 0) return -1;
 	out[n] = 0;
 	return (int)n;
+}
+
+/* A /proc/meminfo value in kB, by its key at the start of a line
+ * ("Cached:" must not match "SwapCached:"); -1 if it is not there. */
+static long meminfo(const char *t, const char *key)
+{
+	size_t k = strlen(key);
+	for (const char *p = t; p && *p; p = strchr(p, '\n') ? strchr(p, '\n') + 1 : NULL)
+		if (!strncmp(p, key, k)) return atol(p + k);
+	return -1;
 }
 
 /* KEY=VALUE lookup like burbumara-conf's val(): last line wins, CR and one
@@ -435,12 +448,19 @@ static void sensors_json(buf_t *b)
 		close(s);
 	}
 
-	/* Free memory, MB. */
-	if (read_file("/proc/meminfo", t, sizeof t) > 0) {
-		char *p = strstr(t, "MemAvailable:");
-		if (p) {
+	/* Free memory, MB. MemAvailable if the kernel has it; the 3.10 kernels
+	 * of these cameras do not: then free + buffers + cache - shared (tmpfs),
+	 * which is what could be had back. */
+	if (read_file(MEMINFO_FILE, t, sizeof t) > 0) {
+		long kb = meminfo(t, "MemAvailable:");
+		if (kb < 0) {
+			long fr = meminfo(t, "MemFree:"), bu = meminfo(t, "Buffers:");
+			long ca = meminfo(t, "Cached:"), sh = meminfo(t, "Shmem:");
+			if (fr >= 0) kb = fr + (bu > 0 ? bu : 0) + (ca > 0 ? ca : 0) - (sh > 0 ? sh : 0);
+		}
+		if (kb >= 0) {
 			if (b->n > 1) bput(b, ",", 1);
-			bprintf(b, "\"memory\":%.1f", atol(p + 13) / 1024.0);
+			bprintf(b, "\"memory\":%.1f", kb / 1024.0);
 		}
 	}
 
@@ -863,6 +883,11 @@ static void on_publish(const unsigned char *p, size_t len)
 	size_t bl = strlen(C.base);
 	if (!strcmp(topic, "homeassistant/status")) {
 		if (!strcmp(payload, "online")) publish_all();
+	} else if (updating && !strncmp(topic, C.base, bl) &&
+		(!strncmp(topic + bl, "/set/", 5) || !strcmp(topic + bl, "/cmd/restart"))) {
+		/* A restart, or a setting that restarts the video, in the middle of
+		 * writing the flash could leave the camera without firmware. */
+		lg(LOG_WARNING, "%s ignored: a firmware update is running", topic + bl + 1);
 	} else if (!strncmp(topic, C.base, bl) && !strncmp(topic + bl, "/set/", 5)) {
 		on_set(topic + bl + 5, payload);
 	} else if (!strncmp(topic, C.base, bl) && !strcmp(topic + bl, "/cmd/restart")) {

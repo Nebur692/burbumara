@@ -52,7 +52,8 @@ camera() {
 	mkdir -p "$R/dev" "$R/proc" "$R/usr/share/burbumara" "$R/tmp" "$R/run/burbumara"
 	printf 'mtd0: 00050000 00010000 "boot"\nmtd3: 00190000 00010000 "kernel"\nmtd4: 00700000 00010000 "rootfs"\nmtd5: 00700000 00010000 "data"\n' >"$R/proc/mtd"
 	for m in mtd0 mtd3 mtd4 mtd5; do printf 'OLD %s\n' $m >"$R/dev/$m"; done
-	printf 'MemTotal: 38000 kB\nMemAvailable: 20000 kB\n' >"$R/proc/meminfo"
+	# Like the camera's 3.10 kernel: no MemAvailable (measured 11-12-2026).
+	printf 'MemTotal:          33724 kB\nMemFree:           14880 kB\nBuffers:            1000 kB\nCached:             2796 kB\n' >"$R/proc/meminfo"
 	printf 'IMAGE_ID=%s\n' "$MODEL" >"$R/etc/os-release"
 	echo 0.1.0 >"$R/usr/share/burbumara/version"
 	cp "$BASE/firma" "$R/bin/burbumara-firma"; cp "$BB" "$R/bin/busybox.copy"
@@ -71,7 +72,10 @@ camera() {
 	EOF
 	printf '#!/bin/sh\necho "flash_eraseall ${1##*/}" >>"$ROOT/calls"\n: >"$1"\n' >"$R/bin/flash_eraseall"
 	printf '#!/bin/sh\necho reboot >>"$ROOT/calls"\n' >"$R/bin/reboot"
-	for s in S31prudynt S33burbumara-vigia S92burbumara-agente S40network S30dropbear; do
+	# The services of a real image: the ones the updater stops and others that
+	# must never be stopped (on the camera, stopping all of them lost the WiFi).
+	for s in S01syslogd S30dropbear S31prudynt S33burbumara-vigia S36wireless S37cfg-autorestore \
+		S38wpa_supplicant S40network S50mdnsd S52netwatch S92burbumara-agente S98recorder; do
 		printf '#!/bin/sh\necho "%s $1" >>"$ROOT/calls"\n' "$s" >"$R/etc/init.d/$s"
 	done
 	rm -f "$R/etc/init.d/S10daynightd"
@@ -117,8 +121,8 @@ check "good: kernel written"             'same "$R/dev/mtd3" "$REL/$MODEL.kernel
 check "good: rootfs written"             'same "$R/dev/mtd4" "$REL/$MODEL.rootfs"'
 check "good: boot and data untouched"    '[ "$(cat "$R/dev/mtd0")" = "OLD mtd0" ] && [ "$(cat "$R/dev/mtd5")" = "OLD mtd5" ]'
 check "good: result ok 0.2.0"            'grep -q " ok 0.2.0 installed$" "$R/etc/burbumara-ota.last"'
-check "good: services stopped"           'grep -q "^S31prudynt stop$" "$R/calls" && grep -q "^S92burbumara-agente stop$" "$R/calls"'
-check "good: network and SSH kept"       '! grep -q "^S40network stop$" "$R/calls" && ! grep -q "^S30dropbear stop$" "$R/calls"'
+check "good: watchdogs, then video stopped" '[ "$(grep " stop$" "$R/calls" | tr "\n" " ")" = "S33burbumara-vigia stop S52netwatch stop S98recorder stop S31prudynt stop " ]'
+check "good: nothing else stopped"       '! grep " stop$" "$R/calls" | grep -qvE "^(S33burbumara-vigia|S52netwatch|S98recorder|S31prudynt) stop$"'
 
 # 2. Signed by someone else: refused before anything is stopped or written.
 camera badsig; REL=$BASE/rel-badsig; release "$REL" 0.2.0 $MODEL "$BASE/other"
@@ -147,9 +151,14 @@ check "damaged: services started again"  'grep -q "^S31prudynt start$" "$R/calls
 
 # 6. Not enough RAM for both parts.
 camera ram; REL=$BASE/rel-ram; release "$REL" 0.2.0 $MODEL "$BASE/key"
-printf 'MemAvailable: 3000 kB\n' >"$R/proc/meminfo"
+printf 'MemTotal:          33724 kB\nMemFree:            3000 kB\n' >"$R/proc/meminfo"
 ota "$REL"; rc=$?
-check "low RAM: refused, services back"  '[ $rc = 1 ] && grep -q "not enough free memory" "$R/out" && code 084 && untouched && grep -q "^S31prudynt start$" "$R/calls"'
+check "low RAM: refused, services back"  '[ $rc = 1 ] && grep -q "not enough free memory (3000 kB" "$R/out" && code 084 && untouched && grep -q "^S31prudynt start$" "$R/calls"'
+check "low RAM: restarted in reverse"    '[ "$(grep " start$" "$R/calls" | tr "\n" " ")" = "S31prudynt start S98recorder start S52netwatch start S33burbumara-vigia start " ]'
+camera ram2; REL=$BASE/rel-ram2; release "$REL" 0.2.0 $MODEL "$BASE/key"
+printf 'MemTotal: 65536 kB\nMemFree: 30000 kB\nMemAvailable: 3000 kB\n' >"$R/proc/meminfo"
+ota "$REL"; rc=$?
+check "low RAM: MemAvailable wins if there" '[ $rc = 1 ] && grep -q "not enough free memory (3000 kB" "$R/out" && untouched'
 
 # 7. Larger than its partition.
 camera big; REL=$BASE/rel-big; KS=1700000 release "$REL" 0.2.0 $MODEL "$BASE/key"

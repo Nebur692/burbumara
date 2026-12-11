@@ -11,8 +11,9 @@
 #   1. download the release manifest (model, version, size and SHA-256 of each
 #      part) and its signature; check the signature with the built-in key;
 #   2. check the model, the version and that each part fits its partition;
-#   3. stop the services, check there is RAM for both parts, download them
-#      and check their SHA-256;
+#   3. stop the services that could restart the camera or the video (STOP;
+#      the network keeps running), check there is RAM for both parts,
+#      download them and check their SHA-256;
 #   4. stage 2, from RAM: busybox and the flash tools are copied to tmpfs and
 #      run from there; the hardware watchdog is fed from there; each part is
 #      written, read back and compared (3 tries); then the camera restarts.
@@ -35,8 +36,14 @@ INITD=/etc/init.d
 BUSYBOX=/bin/busybox
 FIRMA=/usr/sbin/burbumara-firma
 RAM_SPARE_KB=4096       # left free after both parts are in RAM
-# Services that stay up while flashing: network (to be reachable) and SSH.
-KEEP=" S36wireless S38wpa_supplicant S40network S40wired-gateway S41ifplugd S30dropbear K99watchdog "
+# Services stopped for the update, in this order (started again in reverse if
+# it is called off): the ones that could restart the camera or the video, or
+# write to the flash, while it is being written. Everything else, the network
+# above all, keeps running: the first version stopped all but a list of
+# network services, and on a real camera that lost the WiFi until it was
+# unplugged (11-12-2026). The video memory is reserved apart, so stopping
+# more frees almost nothing (measured: 0.4 MB).
+STOP="S33burbumara-vigia S52netwatch S50crond S98recorder S95recordmgr S31prudynt"
 
 log() { logger -t "$TAG" "$*" 2>/dev/null; echo "$TAG: $*" >&2; }
 result() { echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) $*" >"$LAST"; }
@@ -47,12 +54,19 @@ mtd_of() { sed -n "s/^\(mtd[0-9]*\): \([0-9a-f]*\) [0-9a-f]* \"$1\"$/\1/p" "$PRO
 mtd_size() { s=$(sed -n "s/^mtd[0-9]*: \([0-9a-f]*\) [0-9a-f]* \"$1\"$/\1/p" "$PROC_MTD"); [ -n "$s" ] && echo $((0x$s)); }
 get() { curl -fsSL --max-time "$2" -o "$3" "$1"; }
 
-services() { # services stop|start: everything but the network and SSH
-	if [ "$1" = stop ]; then list=$(ls -r "$INITD"/S* 2>/dev/null); else list=$(ls "$INITD"/S* 2>/dev/null); fi
+services() { # services stop|start: only those in STOP
+	list=$STOP
+	[ "$1" = start ] && { list=""; for s in $STOP; do list="$s $list"; done; }
 	for s in $list; do
-		case "$KEEP" in *" ${s##*/} "*) continue ;; esac
-		[ -x "$s" ] && "$s" "$1" >/dev/null 2>&1
+		[ -x "$INITD/$s" ] && "$INITD/$s" "$1" >/dev/null 2>&1
 	done
+}
+# Free memory in kB. MemAvailable if the kernel has it; the 3.10 kernels of
+# these cameras do not, so MemFree, read after dropping the page cache.
+free_mem() {
+	v=$(sed -n 's/^MemAvailable: *\([0-9]*\) kB$/\1/p' "$MEMINFO")
+	[ -n "$v" ] || v=$(sed -n 's/^MemFree: *\([0-9]*\) kB$/\1/p' "$MEMINFO")
+	echo "$v"
 }
 
 install() {
@@ -101,7 +115,7 @@ install() {
 	log "updating $have -> $ver: stopping the services"
 	services stop
 	sync; echo 3 >/proc/sys/vm/drop_caches 2>/dev/null
-	free_kb=$(sed -n 's/^MemAvailable: *\([0-9]*\) kB$/\1/p' "$MEMINFO")
+	free_kb=$(free_mem)
 	need_kb=$(( (ks + rs) / 1024 + RAM_SPARE_KB ))
 	if [ -z "$free_kb" ] || [ "$free_kb" -lt "$need_kb" ]; then
 		services start; fail 042-001-141-084 "not enough free memory (${free_kb:-?} kB, need $need_kb kB)"
@@ -145,6 +159,10 @@ stage2() {
 	trap '' HUP INT TERM
 	exec >>"$W/ota.log" 2>&1
 	. "$W/plan"   # written by stage 1 above: only KEY=value lines
+
+	# The agent (which started this) runs from the rootfs about to be
+	# rewritten: stop it so it cannot act on half-written code.
+	killall burbumara-agente 2>/dev/null
 
 	# Feed the hardware watchdog from RAM (the JZ driver allows one opener).
 	wd=""

@@ -52,12 +52,14 @@ camera() {
 		"$R" "$R" "$R" "$R" >"$R/conf-tool"
 	# The updater stand-in fails like the real one: its result line, then exit 1.
 	echo "2026-12-11T10:00:00Z error 042-001-141-065 the download is damaged (checksum)" >"$R/ota.next"
-	printf '#!/bin/sh\necho "ota $*" >>%s/calls\ncat %s/ota.next >%s/ota.last\nsleep 2\nexit 1\n' "$R" "$R" "$R" >"$R/ota"
+	printf '#!/bin/sh\necho "ota $*" >>%s/calls\ncat %s/ota.next >%s/ota.last\nsleep 3\nexit 1\n' "$R" "$R" "$R" >"$R/ota"
 	printf '#!/bin/sh\necho reboot >>%s/calls\n' "$R" >"$R/reboot"
 	chmod +x "$R/conf-tool" "$R/ota" "$R/reboot"
+	# The camera's 3.10 kernel has no MemAvailable (measured 11-12-2026).
+	printf 'MemTotal:          33724 kB\nMemFree:           14880 kB\nBuffers:            1000 kB\nCached:             2796 kB\nSwapCached:        99999 kB\nShmem:               256 kB\n' >"$R/meminfo"
 	gcc -Os -Wall -Wextra -Werror -Wformat-truncation=2 -o "$R/agente" "$SRC" \
 		-DCONF_FILE="\"$R/etc/burbumara.conf\"" -DVERSION_FILE="\"$R/version\"" \
-		-DOS_RELEASE="\"$R/os-release\"" -DCONF_TOOL="\"$R/conf-tool\"" -DOTA_TOOL="\"$R/ota\"" -DOTA_LAST="\"$R/ota.last\"" \
+		-DOS_RELEASE="\"$R/os-release\"" -DCONF_TOOL="\"$R/conf-tool\"" -DOTA_TOOL="\"$R/ota\"" -DOTA_LAST="\"$R/ota.last\"" -DMEMINFO_FILE="\"$R/meminfo\"" \
 		-DPRUDYNT_SOCK="\"$R/prudynt.sock\"" -DRUN_DIR="\"$R/run/burbumara\"" \
 		-DMODE_FILE="\"$R/run/thingino/daynight_mode\"" -DWIFI_IF='"lo"' \
 		-DLATEST_URL="\"file://$R/latest.json\"" -DREBOOT_CMD="\"$R/reboot\"" -DFIRST_CHECK=1 \
@@ -90,6 +92,8 @@ check "state: day/night Auto"           '[ "$(field $T/state daynight)" = Auto ]
 check "state: codec H.265, 640x360"     '[ "$(field $T/state codec)" = H.265 ] && [ "$(field $T/state detect)" = 640x360 ]'
 check "state: mic volume 80"            '[ "$(field $T/state mic_vol)" = 80 ]'
 check "sensors: memory and mode"        '[ -n "$(field $T/sensors memory)" ] && [ "$(field $T/sensors mode)" = Day ]'
+# free + buffers + cache - shared = 18420 kB = 18.0 MB (SwapCached not taken for Cached)
+check "sensors: memory without MemAvailable" '[ "$(field $T/sensors memory)" = 18.0 ]'
 
 # 3. Commands, as Home Assistant sends them.
 put $T/set/mic_vol 55.0
@@ -122,6 +126,8 @@ check "update: no result yet, no summary" '[ -z "$(field $T/update release_summa
 put $T/cmd/update install
 check "update: installer started"       'until_ 5 "grep -q \"^ota install$\" \"$R/calls\""'
 check "update: in progress shown"       '[ "$(field $T/update in_progress)" = True ]'
+put $T/cmd/restart PRESS; put $T/set/mic_vol 33
+check "update: restart and settings ignored meanwhile" 'until_ 10 "[ \"\$(field $T/update in_progress)\" = False ]" && ! grep -q "^reboot$" "$R/calls" && [ "$(field $T/state mic_vol)" = 55 ]'
 check "update: failed one clears"       'until_ 10 "[ \"\$(field $T/update in_progress)\" = False ]"'
 check "update: failure shown with code"  'until_ 10 "field $T/update release_summary | grep -q \"damaged.*042-001-141-065\""'
 put $T/cmd/restart PRESS
