@@ -7,8 +7,10 @@ Talk (Frigate -> camera speaker):
 - full RTP header: CSRCs, header extension and padding are skipped;
 - packets in order: repeated or late ones dropped, up to 5 lost ones
   filled in by Opus concealment;
-- 60 ms of cushion at the start of each call against WiFi jitter; go2rtc
-  keeps the session open, so a pause over 0.5 s ends a call;
+- 60 ms of cushion at the start of each call against WiFi jitter; half a
+  second with nothing received ends a call (go2rtc opens a session for
+  each talk and leaves the old ones open and silent: the call never
+  ended and the next talker was ignored);
 - a summary line per call (packets, concealed, dropped, decode errors);
 - Opus offered before AAC, so WebRTC clients pick it first.
 
@@ -19,7 +21,7 @@ Microphone (camera -> Frigate):
   which WebRTC heard as gaps and overlaps.
 
 diff --git a/src/audio/BackchannelWorker.cpp b/src/audio/BackchannelWorker.cpp
-index bcbbcc1..efd1edf 100644
+index bcbbcc1..7db9c9c 100644
 --- a/src/audio/BackchannelWorker.cpp
 +++ b/src/audio/BackchannelWorker.cpp
 @@ -6,6 +6,7 @@
@@ -93,7 +95,7 @@ index bcbbcc1..efd1edf 100644
      pcm.resize(static_cast<size_t>(nsamples));
      outPcmBuffer = std::move(pcm);
      return true;
-@@ -160,15 +183,111 @@ bool BackchannelWorker::decodeFrame(const uint8_t *payload, size_t payloadSize,
+@@ -160,15 +183,103 @@ bool BackchannelWorker::decodeFrame(const uint8_t *payload, size_t payloadSize,
    return true;
  }
  
@@ -102,7 +104,9 @@ index bcbbcc1..efd1edf 100644
 +static constexpr int kPrebufferMs = 60;
 +// Lost packets filled in by Opus concealment (longer gaps: plain silence).
 +static constexpr int kMaxConceal = 5;
-+// A pause this long ends a talk burst (go2rtc keeps the session open).
++// Nothing received for this long ends a call. go2rtc opens a new session
++// for each talk and leaves the old ones open and silent, so a call never
++// ended and the next talker was ignored.
 +static constexpr int64_t kBurstGapMs = 500;
 +
 +int BackchannelWorker::outputRate() const {
@@ -153,7 +157,6 @@ index bcbbcc1..efd1edf 100644
 +  currentSessionId = sessionId;
 +  resetOpusDecoder();
 +  seqTracker.reset();
-+  burstClock.reset();
 +  lastFrameSamples = 0;
 +  statPackets = statConcealed = statDropped = statErrors = 0;
 +  if (cfg->audio.output_enabled) {
@@ -176,15 +179,6 @@ index bcbbcc1..efd1edf 100644
    if (!cfg->audio.output_enabled) {
      return true;
    }
-+  const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-+                            std::chrono::steady_clock::now().time_since_epoch())
-+                            .count();
-+  if (burstClock.pausedBefore(nowMs, kBurstGapMs)) {
-+    unsigned int id = currentSessionId;
-+    sessionEnd("pause");
-+    sessionStart(id);
-+    burstClock.pausedBefore(nowMs, kBurstGapMs);
-+  }
 +  statPackets++;
 +#if defined(USE_OPUS) && USE_OPUS
 +  if (frame.format == IMPBackchannelFormat::OPUS && frame.hasSeq) {
@@ -206,7 +200,7 @@ index bcbbcc1..efd1edf 100644
      return true; // Continue processing loop, maybe next frame works
    }
  
-@@ -177,30 +296,8 @@ bool BackchannelWorker::processFrame(const BackchannelFrame &frame) {
+@@ -177,30 +288,8 @@ bool BackchannelWorker::processFrame(const BackchannelFrame &frame) {
      return true; // Nothing to process
    }
  
@@ -239,7 +233,20 @@ index bcbbcc1..efd1edf 100644
    return true;
  }
  
-@@ -233,7 +330,7 @@ void BackchannelWorker::run() {
+@@ -229,11 +318,19 @@ void BackchannelWorker::run() {
+       break;
+     }
+ 
+-    BackchannelFrame frame = global_backchannel->inputQueue->wait_read();
++    BackchannelFrame frame;
++    if (!global_backchannel->inputQueue->wait_read_for(
++            &frame, std::chrono::milliseconds(kBurstGapMs))) {
++      // Nothing for a while: this call is over, whichever session sent it.
++      if (currentSessionId != 0) {
++        sessionEnd("pause");
++      }
++      continue;
++    }
  
      if (frame.isShutdownSentinel) {
        LOG_DEBUG("Received shutdown sentinel --- resetting for next session");
@@ -267,7 +274,7 @@ index bcbbcc1..efd1edf 100644
                 << static_cast<unsigned>(currentSessionId) << " playing "
                 << IMPBackchannel::getFormatName(frame.format) << ".");
 diff --git a/src/audio/BackchannelWorker.hpp b/src/audio/BackchannelWorker.hpp
-index 2233fe2..f04e443 100644
+index 2233fe2..05fbfa4 100644
 --- a/src/audio/BackchannelWorker.hpp
 +++ b/src/audio/BackchannelWorker.hpp
 @@ -5,6 +5,7 @@
@@ -278,7 +285,7 @@ index 2233fe2..f04e443 100644
  #include "stream/globals.hpp"
  
  #include <cstdint>
-@@ -30,6 +31,19 @@ private:
+@@ -30,6 +31,18 @@ private:
                     std::vector<int16_t> &outPcmBuffer);
  
    unsigned int currentSessionId;
@@ -292,7 +299,6 @@ index 2233fe2..f04e443 100644
 +  void sendPcm(std::vector<int16_t> &&pcm, int inputRate);
 +  void concealOpus(int missing);
 +  burbu::SeqTracker seqTracker;
-+  burbu::BurstClock burstClock;
 +  int lastFrameSamples;
 +  unsigned int statPackets, statConcealed, statDropped, statErrors;
  
@@ -315,10 +321,10 @@ index 9a923f2..8a594ae 100644
    /* Add new formats here */
 diff --git a/src/network/rtsp/BurbuRtp.hpp b/src/network/rtsp/BurbuRtp.hpp
 new file mode 100644
-index 0000000..d2a694b
+index 0000000..a630008
 --- /dev/null
 +++ b/src/network/rtsp/BurbuRtp.hpp
-@@ -0,0 +1,89 @@
+@@ -0,0 +1,73 @@
 +#ifndef BURBU_RTP_HPP
 +#define BURBU_RTP_HPP
 +
@@ -388,22 +394,6 @@ index 0000000..d2a694b
 +  if (off < -2) off = -2;
 +  return predicted + static_cast<uint32_t>(off);
 +}
-+
-+// Talk comes in bursts over one long-lived RTSP session (go2rtc keeps it
-+// open): a pause longer than gapMs ends a burst. Each new burst starts with
-+// a clean decoder and a fresh cushion, since the speaker buffer ran dry.
-+struct BurstClock {
-+  bool started = false;
-+  int64_t lastMs = 0;
-+  void reset() { started = false; }
-+  // True when this packet starts a new burst after a pause (not the first).
-+  bool pausedBefore(int64_t nowMs, int64_t gapMs) {
-+    bool paused = started && nowMs - lastMs > gapMs;
-+    started = true;
-+    lastMs = nowMs;
-+    return paused;
-+  }
-+};
 +
 +} // namespace burbu
 +
@@ -506,6 +496,37 @@ index b4b7fc2..775f92a 100644
          }
          s.audioRtp.timestamp = new_ts;
          s.hasAudioRtpTs = true;
+diff --git a/src/stream/MsgChannel.hpp b/src/stream/MsgChannel.hpp
+index b329889..6b71b4e 100644
+--- a/src/stream/MsgChannel.hpp
++++ b/src/stream/MsgChannel.hpp
+@@ -1,6 +1,7 @@
+ #ifndef MsgChannel_hpp
+ #define MsgChannel_hpp
+ 
++#include <chrono>
+ #include <atomic>
+ #include <condition_variable>
+ #include <cstddef>
+@@ -186,6 +187,18 @@ public:
+     return false;
+   }
+ 
++  // BurbuMara: wait at most `timeout` for an element; false if none came.
++  bool wait_read_for(T *out, std::chrono::milliseconds timeout) {
++    std::unique_lock<std::mutex> lck(cv_mtx);
++    if (!write_cv.wait_for(lck, timeout, [this] { return can_read(); }))
++      return false;
++    queued_bytes -= dataBytes(msg_buffer.back());
++    *out = std::move(msg_buffer.back());
++    msg_buffer.pop_back();
++    space_cv.notify_one();
++    return true;
++  }
++
+   T wait_read() {
+     std::unique_lock<std::mutex> lck(cv_mtx);
+     while (!can_read()) {
 diff --git a/src/stream/globals.hpp b/src/stream/globals.hpp
 index 6ebfbef..abf01db 100644
 --- a/src/stream/globals.hpp
