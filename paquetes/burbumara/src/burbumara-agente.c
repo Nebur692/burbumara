@@ -58,6 +58,9 @@
 #ifndef CONF_TOOL
 #define CONF_TOOL     "/usr/sbin/burbumara-conf"
 #endif
+#ifndef OTA_LAST
+#define OTA_LAST      "/etc/burbumara-ota.last"
+#endif
 #ifndef OTA_TOOL
 #define OTA_TOOL      "/usr/sbin/burbumara-ota"
 #endif
@@ -508,18 +511,70 @@ static void check_latest(void)
 	clean(latest);
 }
 
+/* The updater leaves its last result in OTA_LAST, one line:
+ *   <UTC time> ok <version> installed
+ *   <UTC time> error <burburito code> <detail>
+ * Home Assistant shows it as the update's summary, in the camera's language,
+ * with the code to look up (burburito.json of this repository). */
+static const struct { const char *code, *en, *es; } OTA_ERR[] = {
+	{ "042-001-141-001", "could not reach the update server; nothing was written",
+	                     "no llegó al servidor de versiones; no se ha escrito nada" },
+	{ "042-001-141-062", "there is no update for this camera model yet",
+	                     "todavía no hay versión para este modelo de cámara" },
+	{ "042-001-141-041", "the update was NOT signed by BurbuMara and was refused",
+	                     "la versión NO estaba firmada por BurbuMara y se ha rechazado" },
+	{ "042-001-141-144", "the published update is malformed; nothing was written",
+	                     "la versión publicada está mal hecha; no se ha escrito nada" },
+	{ "042-001-141-102", "the update is for another camera model; nothing was written",
+	                     "la versión es de otro modelo de cámara; no se ha escrito nada" },
+	{ "042-001-141-066", "the update does not fit this camera; nothing was written",
+	                     "la versión no cabe en esta cámara; no se ha escrito nada" },
+	{ "042-001-141-084", "not enough free memory; nothing was written",
+	                     "no había memoria libre suficiente; no se ha escrito nada" },
+	{ "042-001-141-065", "the download arrived damaged; nothing was written",
+	                     "la descarga llegó estropeada; no se ha escrito nada" },
+	{ "042-001-141-142", "internal updater error; nothing was written",
+	                     "fallo interno del actualizador; no se ha escrito nada" },
+	{ "042-001-141-500", "the camera's memory did not keep the new version: recover it with the SD card",
+	                     "la memoria de la cámara no guardó la versión nueva: recupérala con la tarjeta SD" },
+};
+
+static void ota_summary(char *out, size_t size)
+{
+	char t[256], when[24] = "", what[8] = "", arg[24] = "";
+	out[0] = 0;
+	if (read_file(OTA_LAST, t, sizeof t) <= 0) return;
+	if (sscanf(t, "%23s %7s %23s", when, what, arg) < 2) return;
+	when[10] = 0;                                   /* the day is enough */
+	clean(when); clean(arg);
+	if (!strcmp(what, "ok")) {
+		snprintf(out, size, C.es ? "Última actualización: %s, el %s." : "Last update: %s, on %s.",
+			arg, when);
+		return;
+	}
+	const char *msg = C.es ? "fallo sin catalogar" : "uncatalogued failure", *code = "042-001-141-000";
+	for (size_t i = 0; i < sizeof OTA_ERR / sizeof OTA_ERR[0]; i++)
+		if (!strcmp(arg, OTA_ERR[i].code)) { msg = C.es ? OTA_ERR[i].es : OTA_ERR[i].en; code = arg; break; }
+	snprintf(out, size, C.es ? "⚠️ La actualización del %s falló: %s. Código burburito: %s"
+	                         : "⚠️ The update on %s failed: %s. Burburito code: %s",
+		when, msg, code);
+}
+
 static void update_json(buf_t *b)
 {
+	char sum[256];
+	ota_summary(sum, sizeof sum);
 	bprintf(b, "{\"installed_version\":\"%s\",\"latest_version\":\"%s\",\"in_progress\":%s,"
+		"\"release_summary\":\"%s\","
 		"\"release_url\":\"https://github.com/" BURBUMARA_REPO "/releases/latest\"}",
-		C.version, latest[0] ? latest : C.version, updating ? "true" : "false");
+		C.version, latest[0] ? latest : C.version, updating ? "true" : "false", sum);
 }
 
 static void start_update(void)
 {
 	if (updating) return;
 	if (access(OTA_TOOL, X_OK) != 0) {
-		lg(LOG_ERR, "E-ota: this firmware has no updater");
+		lg(LOG_ERR, "E-ota 042-001-141-103: this firmware has no updater");
 		return;
 	}
 	pid_t pid = fork();

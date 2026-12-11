@@ -50,12 +50,14 @@ camera() {
 	printf '{"tag_name": "v0.2.0", "name": "BurbuMara 0.2.0"}' >"$R/latest.json"
 	printf '#!/bin/sh\nexec env -i ROOT=%s PATH=%s/bin %s/bin/sh %s/bin/burbumara-conf "$@"\n' \
 		"$R" "$R" "$R" "$R" >"$R/conf-tool"
-	printf '#!/bin/sh\necho "ota $*" >>%s/calls\nsleep 2\nexit 1\n' "$R" >"$R/ota"
+	# The updater stand-in fails like the real one: its result line, then exit 1.
+	echo "2026-12-11T10:00:00Z error 042-001-141-065 the download is damaged (checksum)" >"$R/ota.next"
+	printf '#!/bin/sh\necho "ota $*" >>%s/calls\ncat %s/ota.next >%s/ota.last\nsleep 2\nexit 1\n' "$R" "$R" "$R" >"$R/ota"
 	printf '#!/bin/sh\necho reboot >>%s/calls\n' "$R" >"$R/reboot"
 	chmod +x "$R/conf-tool" "$R/ota" "$R/reboot"
 	gcc -Os -Wall -Wextra -Werror -Wformat-truncation=2 -o "$R/agente" "$SRC" \
 		-DCONF_FILE="\"$R/etc/burbumara.conf\"" -DVERSION_FILE="\"$R/version\"" \
-		-DOS_RELEASE="\"$R/os-release\"" -DCONF_TOOL="\"$R/conf-tool\"" -DOTA_TOOL="\"$R/ota\"" \
+		-DOS_RELEASE="\"$R/os-release\"" -DCONF_TOOL="\"$R/conf-tool\"" -DOTA_TOOL="\"$R/ota\"" -DOTA_LAST="\"$R/ota.last\"" \
 		-DPRUDYNT_SOCK="\"$R/prudynt.sock\"" -DRUN_DIR="\"$R/run/burbumara\"" \
 		-DMODE_FILE="\"$R/run/thingino/daynight_mode\"" -DWIFI_IF='"lo"' \
 		-DLATEST_URL="\"file://$R/latest.json\"" -DREBOOT_CMD="\"$R/reboot\"" -DFIRST_CHECK=1 \
@@ -116,10 +118,12 @@ check "camera ON: video started"        'until_ 10 "grep -q \"^S31prudynt start$
 
 # 5. Firmware update and restart.
 check "update: latest 0.2.0"            'until_ 10 "[ \"\$(field $T/update latest_version)\" = 0.2.0 ]" && [ "$(field $T/update installed_version)" = 0.1.0 ]'
+check "update: no result yet, no summary" '[ -z "$(field $T/update release_summary)" ]'
 put $T/cmd/update install
 check "update: installer started"       'until_ 5 "grep -q \"^ota install$\" \"$R/calls\""'
 check "update: in progress shown"       '[ "$(field $T/update in_progress)" = True ]'
 check "update: failed one clears"       'until_ 10 "[ \"\$(field $T/update in_progress)\" = False ]"'
+check "update: failure shown with code"  'until_ 10 "field $T/update release_summary | grep -q \"damaged.*042-001-141-065\""'
 put $T/cmd/restart PRESS
 check "restart: reboot asked"           'until_ 5 "grep -q \"^reboot$\" \"$R/calls\""'
 
@@ -140,11 +144,16 @@ check "agent gone: offline (will)"      'until_ 120 "[ \"\$(get $T/availability)
 mosquitto_pub -p $PORT -t $DISC -r -n
 camera es "LANGUAGE=es
 "
+echo "2026-12-10T09:00:00Z ok 0.1.0 installed" >"$R/ota.last"
 agent
 check "es: online"                      'until_ 10 "[ \"\$(get $T/availability)\" = online ]"'
 check "es: names in Spanish"            'until_ 5 "get $DISC | grep -q Cámara"'
 put $T/set/daynight Noche
 check "es: select by Spanish option"    'until_ 10 "[ \"\$(field $T/state daynight)\" = Noche ]"'
+check "es: last good update shown"      '[ "$(field $T/update release_summary)" = "Última actualización: 0.1.0, el 2026-12-10." ]'
+echo "2026-12-11T10:00:00Z error 042-001-141-999 something new" >"$R/ota.next"
+put $T/cmd/update install
+check "es: unknown code shown as 000"   'until_ 10 "field $T/update release_summary | grep -q \"sin catalogar.*042-001-141-000\""'
 rss=$(awk '/VmRSS/ {print $2}' /proc/$AGENT/status)
 echo "      (agent resident memory here: ${rss} kB)"
 

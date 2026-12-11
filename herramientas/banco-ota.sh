@@ -9,7 +9,8 @@
 # (file:// URLs) signed with a throw-away key; the checker is built for this
 # machine with that key. Nothing touches a real partition, the real
 # watchdog, or reboots this machine.
-# Needs gcc, the mbedtls headers (libmbedtls-dev), openssl and curl.
+# Needs gcc, the mbedtls headers (libmbedtls-dev), openssl, curl and python3
+# (a local web server: GitHub answers 404 for a model it has no update for).
 # Prints OK/FAIL per case and exits 1 if any case fails.
 #
 # BurbuMara (c) Nebur692 - GPL-2.0
@@ -17,9 +18,10 @@ set -u
 BB=${1:?busybox binary}; JCT=${2:?jct binary}
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 FILES=$REPO/paquetes/burbumara/files
-for t in gcc openssl curl; do command -v $t >/dev/null || { echo "missing: $t"; exit 2; }; done
+for t in gcc openssl curl python3; do command -v $t >/dev/null || { echo "missing: $t"; exit 2; }; done
 BASE=$(mktemp -d "${TMPDIR:-/tmp}/burbumara-banco-ota.XXXXXX")
-trap 'rm -r -- "${BASE:?}"' EXIT
+WEB=""
+trap '[ -n "$WEB" ] && kill "$WEB" 2>/dev/null; rm -r -- "${BASE:?}"' EXIT
 . "$REPO/herramientas/raiz-falsa.sh"
 
 MODEL=test_cam_t31
@@ -96,13 +98,16 @@ camera() {
 		echo "STOP: a real system path is left in the updater under test"; exit 3
 	fi
 }
-ota() { # ota <release dir>: run the update; returns its exit code
-	env -i ROOT="$R" PATH="$R/bin" OTA_REBOOT="$R/bin/reboot" "$R/bin/sh" -c "burbumara-ota install file://$1" >>"$R/out" 2>&1
+ota() { # ota <release dir | http URL>: run the update; returns its exit code
+	case $1 in http*) u=$1 ;; *) u=file://$1 ;; esac
+	env -i ROOT="$R" PATH="$R/bin" OTA_REBOOT="$R/bin/reboot" "$R/bin/sh" -c "burbumara-ota install $u" >>"$R/out" 2>&1
 }
 # The stage 2 runs detached from stage 1's exec: wait for its result.
 until_() { for _ in $(seq $(($1 * 10))); do eval "$2" && return 0; sleep 0.1; done; return 1; }
 same() { cmp -s "$1" "$2"; }
 untouched() { [ "$(cat "$R/dev/mtd3")" = "OLD mtd3" ] && [ "$(cat "$R/dev/mtd4")" = "OLD mtd4" ]; }
+# code NNN: the result line carries burburito code 042-001-141-NNN (what HA shows).
+code() { grep -q "^[^ ]* error 042-001-141-$1 " "$R/etc/burbumara-ota.last"; }
 
 # 1. A good update: both parts written and read back, data and boot untouched.
 camera good; REL=$BASE/rel-good; release "$REL" 0.2.0 $MODEL "$BASE/key"
@@ -118,7 +123,7 @@ check "good: network and SSH kept"       '! grep -q "^S40network stop$" "$R/call
 # 2. Signed by someone else: refused before anything is stopped or written.
 camera badsig; REL=$BASE/rel-badsig; release "$REL" 0.2.0 $MODEL "$BASE/other"
 ota "$REL"; rc=$?
-check "bad signature: refused (1)"       '[ $rc = 1 ] && grep -q "NOT signed" "$R/out"'
+check "bad signature: refused (1)"       '[ $rc = 1 ] && grep -q "NOT signed" "$R/out" && code 041'
 check "bad signature: nothing done"      'untouched && [ ! -s "$R/calls" ]'
 
 # 3. Another model.
@@ -126,7 +131,7 @@ camera model; REL=$BASE/rel-model; release "$REL" 0.2.0 $MODEL "$BASE/key"
 sed -i "s/^IMAGE_ID=.*/IMAGE_ID=other_cam/" "$REL/$MODEL.manifest"
 openssl dgst -sha256 -sign "$BASE/key" -out "$REL/$MODEL.manifest.sig" "$REL/$MODEL.manifest"
 ota "$REL"; rc=$?
-check "other model: refused"             '[ $rc = 1 ] && grep -q "another model" "$R/out" && untouched && [ ! -s "$R/calls" ]'
+check "other model: refused"             '[ $rc = 1 ] && grep -q "another model" "$R/out" && code 102 && untouched && [ ! -s "$R/calls" ]'
 
 # 4. The version already installed.
 camera same; REL=$BASE/rel-same; release "$REL" 0.1.0 $MODEL "$BASE/key"
@@ -137,24 +142,24 @@ check "same version: nothing to do (0)"  '[ $rc = 0 ] && untouched && [ ! -s "$R
 camera damaged; REL=$BASE/rel-damaged; release "$REL" 0.2.0 $MODEL "$BASE/key"
 printf 'X' | dd of="$REL/$MODEL.rootfs" bs=1 seek=1000 conv=notrunc 2>/dev/null
 ota "$REL"; rc=$?
-check "damaged: refused (checksum)"      '[ $rc = 1 ] && grep -q "damaged" "$R/out" && untouched'
+check "damaged: refused (checksum)"      '[ $rc = 1 ] && grep -q "damaged" "$R/out" && code 065 && untouched'
 check "damaged: services started again"  'grep -q "^S31prudynt start$" "$R/calls"'
 
 # 6. Not enough RAM for both parts.
 camera ram; REL=$BASE/rel-ram; release "$REL" 0.2.0 $MODEL "$BASE/key"
 printf 'MemAvailable: 3000 kB\n' >"$R/proc/meminfo"
 ota "$REL"; rc=$?
-check "low RAM: refused, services back"  '[ $rc = 1 ] && grep -q "not enough free memory" "$R/out" && untouched && grep -q "^S31prudynt start$" "$R/calls"'
+check "low RAM: refused, services back"  '[ $rc = 1 ] && grep -q "not enough free memory" "$R/out" && code 084 && untouched && grep -q "^S31prudynt start$" "$R/calls"'
 
 # 7. Larger than its partition.
 camera big; REL=$BASE/rel-big; KS=1700000 release "$REL" 0.2.0 $MODEL "$BASE/key"
 ota "$REL"; rc=$?
-check "too big: refused before stopping" '[ $rc = 1 ] && grep -q "does not fit" "$R/out" && untouched && [ ! -s "$R/calls" ]'
+check "too big: refused before stopping" '[ $rc = 1 ] && grep -q "does not fit" "$R/out" && code 066 && untouched && [ ! -s "$R/calls" ]'
 
 # 8. Writing fails 3 times: no restart, error kept, a retry is allowed.
 camera wfail; REL=$BASE/rel-wfail; release "$REL" 0.2.0 $MODEL "$BASE/key"; echo fail >"$R/flashmode"
 ota "$REL"
-check "write fails: error recorded"      'until_ 30 "grep -q \"error flash write failed\" \"$R/etc/burbumara-ota.last\""'
+check "write fails: error recorded"      'until_ 30 "grep -q \"error 042-001-141-500 flash write failed\" \"$R/etc/burbumara-ota.last\""'
 check "write fails: 3 tries, no restart" '[ "$(grep -c "^flashcp mtd3$" "$R/calls")" = 3 ] && ! grep -q "^reboot$" "$R/calls"'
 check "write fails: lock released"       '[ ! -e "$R/run/burbumara/ota.lock" ]'
 
@@ -173,7 +178,19 @@ camera inject; REL=$BASE/rel-inject; release "$REL" '0.2.0;touch$IFS'"$BASE"'/pw
 ota "$REL"; rc=$?
 check "injected version: refused"        '[ $rc = 1 ] && grep -q "bad version" "$R/out" && [ ! -e "$BASE/pwned" ] && untouched'
 
-# 12. The checker on its own: a changed manifest no longer matches.
+# 12. Over HTTP, like GitHub: a release without this model (404), then no server.
+PORT=$((20000 + $$ % 20000))
+python3 -m http.server -b 127.0.0.1 -d "$BASE" $PORT >/dev/null 2>&1 & WEB=$!
+until_ 5 "curl -fs -o /dev/null http://127.0.0.1:$PORT/"
+camera nomodel
+ota "http://127.0.0.1:$PORT/rel-none"; rc=$?
+check "not published for it: 062"        '[ $rc = 1 ] && code 062 && untouched && [ ! -s "$R/calls" ]'
+kill "$WEB"; wait "$WEB" 2>/dev/null; WEB=""
+camera noserver
+ota "http://127.0.0.1:$PORT/rel-good"; rc=$?
+check "no server: 001"                   '[ $rc = 1 ] && code 001 && untouched && [ ! -s "$R/calls" ]'
+
+# 13. The checker on its own: a changed manifest no longer matches.
 REL=$BASE/rel-good; cp "$REL/$MODEL.manifest" "$BASE/m2"; echo "VERSION=9.9.9" >>"$BASE/m2"
 "$BASE/firma" "$BASE/m2" "$REL/$MODEL.manifest.sig" 2>/dev/null; rc=$?
 check "checker: changed manifest = 1"    '[ $rc = 1 ]'
