@@ -6,7 +6,8 @@
 # Takes src/network/rtsp/BurbuRtp.hpp out of our prudynt patch, exactly as
 # it ships, and runs every case on the host: RTP header parsing (CSRCs,
 # extension, padding, broken packets), talk packet order (in order,
-# repeated, late, lost, long gaps, sequence wrap) and Opus RTP time
+# repeated, late, lost, long gaps, sequence wrap), talk bursts (pauses in
+# a session that stays open) and Opus RTP time
 # (capture jitter, a frame-sized jump measured on the camera, clock drift,
 # real gaps, timestamp wrap).
 # Prints OK/FAIL per case and exits 1 if any case fails.
@@ -114,6 +115,16 @@ int main() {
   t.reset();
   t.next(65535, 5);
   check(t.next(1, 5) == 1, "order: loss right on the wrap concealed");
+
+  // --- talk bursts over one long-lived session ----------------------------
+  burbu::BurstClock b;
+  check(!b.pausedBefore(1000, 500), "burst: first packet is no pause");
+  check(!b.pausedBefore(1020, 500), "burst: 20 ms later, same burst");
+  check(!b.pausedBefore(1520, 500), "burst: exactly the gap, same burst");
+  check(b.pausedBefore(2021, 500), "burst: past the gap, new burst");
+  check(!b.pausedBefore(2041, 500), "burst: then the same burst again");
+  b.reset();
+  check(!b.pausedBefore(90000, 500), "burst: after reset, no pause");
 
   // --- Opus RTP time --------------------------------------------------------
   const int S = 1920; // 40 ms at 48 kHz, as the camera sends
