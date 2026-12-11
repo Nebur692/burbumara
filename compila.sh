@@ -55,6 +55,14 @@ grep -q '^RTL8189FS_MODULE_OPTS = rtw_bw_mode=0' "$TH/package/wifi-rtl8189fs/wif
 DEFCONFIG="$TH/configs/cameras/$CAMERA/${CAMERA}_defconfig"
 sed -i 's/^BR2_TARGET_UBOOT_FORMAT_CUSTOM_NAME="u-boot-with-spl-lzma.bin"/BR2_TARGET_UBOOT_FORMAT_CUSTOM_NAME="u-boot-with-tpl-lzma.bin"/' "$DEFCONFIG"
 
+# Default camera name: "burbumara" (Thingino would use ing-<brand>-<model>).
+# On first boot Thingino adds a unique suffix (burbumara-a1b2); HOSTNAME= in
+# burbumara.conf sets your own. Thingino writes it in its post-build script,
+# which runs after every package, so it can only be changed there.
+ROOTFS_SCRIPT="$TH/scripts/rootfs_script.sh"
+grep -q '^HOSTNAME=ing-' "$ROOTFS_SCRIPT" || { echo "rootfs_script.sh: default name line not found" >&2; exit 1; }
+sed -i 's/^HOSTNAME=ing-.*/HOSTNAME=burbumara/' "$ROOTFS_SCRIPT"
+
 # Camera profile options (memory, encoder clock, ISP). They must go into the
 # profile itself: Thingino derives the boot arguments and module parameters
 # (rmem, avpu_clk, isp_ch0_pre_dequeue_*) from the camera defconfig only, so a

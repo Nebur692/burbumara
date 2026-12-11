@@ -22,6 +22,10 @@ WIFI_PASS=
 #WIFI_MAC=
 
 # --- Network and time ---
+# Camera name on the network and in Home Assistant. Default: burbumara-xxxx
+# (four characters unique to each camera, from its chip serial number). Do not
+# use "burbumara-" plus four hex characters (e.g. burbumara-bed1): that is the
+# generated form, and the camera would replace it with its own.
 #HOSTNAME=burbumara-door
 # Time zone name from the tz database, e.g. Europe/Madrid. Default: UTC.
 #TZ=
