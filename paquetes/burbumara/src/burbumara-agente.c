@@ -160,7 +160,7 @@ static void scopy(char *d, size_t size, const char *s)
 
 static int read_file(const char *path, char *out, size_t size)
 {
-	int fd = open(path, O_RDONLY);
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
 	if (fd < 0) return -1;
 	ssize_t n = read(fd, out, size - 1);
 	close(fd);
@@ -226,8 +226,8 @@ static void clean(char *s)
 static int run_in(char *const argv[], const char *in, char *out, size_t size)
 {
 	int pfd[2], ifd[2] = { -1, -1 };
-	if (pipe(pfd) < 0) return -1;
-	if (in && pipe(ifd) < 0) { close(pfd[0]); close(pfd[1]); return -1; }
+	if (pipe2(pfd, O_CLOEXEC) < 0) return -1;
+	if (in && pipe2(ifd, O_CLOEXEC) < 0) { close(pfd[0]); close(pfd[1]); return -1; }
 	pid_t pid = fork();
 	if (pid < 0) {
 		close(pfd[0]); close(pfd[1]);
@@ -235,11 +235,12 @@ static int run_in(char *const argv[], const char *in, char *out, size_t size)
 		return -1;
 	}
 	if (pid == 0) {
+		/* Every other descriptor of ours closes on exec (O_CLOEXEC):
+		 * a daemon the program starts (prudynt, daynightd when the
+		 * camera wakes) must not keep our pipe or the broker's socket. */
 		dup2(pfd[1], 1);
-		int nul = open("/dev/null", O_RDWR);
+		int nul = open("/dev/null", O_RDWR | O_CLOEXEC);
 		if (nul >= 0) { dup2(in ? ifd[0] : nul, 0); dup2(nul, 2); }
-		close(pfd[0]);
-		if (in) close(ifd[1]);
 		execv(argv[0], argv);
 		_exit(127);
 	}
@@ -253,8 +254,24 @@ static int run_in(char *const argv[], const char *in, char *out, size_t size)
 	}
 	size_t n = 0;
 	if (out && size) out[0] = 0;
+	/* Read until the pipe ends, or until the program has ended and has
+	 * nothing more ready: something it started in the background may
+	 * still hold its standard output, and that must not hang us (the
+	 * broker drops a client that stops answering). */
+	int st = 0, reaped = 0;
 	for (;;) {
 		char tmp[512];
+		struct pollfd p = { .fd = pfd[0], .events = POLLIN };
+		/* Once the program has ended, only what is already in the
+		 * pipe is read: a daemon that keeps writing cannot hold us. */
+		if (!reaped && waitpid(pid, &st, WNOHANG) == pid) reaped = 1;
+		int pr = poll(&p, 1, reaped ? 0 : 500);
+		if (pr < 0 && errno == EINTR) continue;
+		if (pr == 0) {
+			if (reaped) break;
+			continue;
+		}
+		if (pr < 0) break;
 		ssize_t r = read(pfd[0], tmp, sizeof tmp);
 		if (r < 0 && errno == EINTR) continue;
 		if (r <= 0) break;
@@ -267,8 +284,8 @@ static int run_in(char *const argv[], const char *in, char *out, size_t size)
 		}
 	}
 	close(pfd[0]);
-	int st;
-	while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+	if (!reaped)
+		while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
 	return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
 }
 
@@ -416,7 +433,7 @@ static time_t boot_epoch;          /* once the clock is right (NTP) */
 
 static int prudynt_metrics(char *out, size_t size)
 {
-	int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+	int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
 	if (fd < 0) return -1;
 	struct sockaddr_un a = { .sun_family = AF_UNIX };
 	scopy(a.sun_path, sizeof a.sun_path, PRUDYNT_SOCK);
@@ -456,7 +473,7 @@ static void sensors_json(buf_t *b)
 	}
 
 	/* IP address. */
-	int s = socket(AF_INET, SOCK_DGRAM, 0);
+	int s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
 	if (s >= 0) {
 		struct ifreq ifr;
 		memset(&ifr, 0, sizeof ifr);
@@ -693,7 +710,7 @@ static int mqtt_connect(void)
 		return -1;
 	}
 	for (a = ai; a; a = a->ai_next) {
-		sock = socket(a->ai_family, a->ai_socktype, a->ai_protocol);
+		sock = socket(a->ai_family, a->ai_socktype | SOCK_CLOEXEC, a->ai_protocol);
 		if (sock < 0) continue;
 		struct timeval tv = { 10, 0 };
 		setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);

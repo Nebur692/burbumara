@@ -10,7 +10,13 @@ start() {
 }
 
 stop() {
+	# TERM first; whatever is still there after 5 s gets KILL (a stuck
+	# process must not survive a restart next to the new one).
+	pid=$(cat "$PIDFILE" 2>/dev/null)
 	start-stop-daemon -K -p "$PIDFILE" >/dev/null 2>&1
+	n=0
+	while [ -n "$pid" ] && [ -d "/proc/$pid" ] && [ $n -lt 10 ]; do sleep 0.5; n=$((n + 1)); done
+	[ -n "$pid" ] && [ -d "/proc/$pid" ] && kill -9 "$pid" 2>/dev/null
 	rm -f "$PIDFILE"
 }
 

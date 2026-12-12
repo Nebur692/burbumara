@@ -23,7 +23,7 @@ done
 BASE=$(mktemp -d "${TMPDIR:-/tmp}/burbumara-banco-agente.XXXXXX")
 PORT=$((20000 + $$ % 20000))
 PIDS=""
-cleanup() { for p in $PIDS; do kill "$p" 2>/dev/null; done; wait 2>/dev/null; rm -r -- "${BASE:?}"; }
+cleanup() { for p in $PIDS $(cat "$BASE"/*/daemons 2>/dev/null); do kill "$p" 2>/dev/null; done; wait 2>/dev/null; rm -r -- "${BASE:?}"; }
 trap cleanup EXIT
 . "$REPO/herramientas/raiz-falsa.sh"
 
@@ -128,12 +128,21 @@ check "root pass: never published"      '! mosquitto_sub -p $PORT -t "$T/#" -W 2
 
 # 4. The Camera switch: standby.
 : >"$R/calls"
+# The real init script leaves prudynt and daynightd running with the agent's
+# pipe as their stdout (seen 12-12-2026: the agent hung reading it). The
+# stand-in does the same: a daemon that outlives the script and keeps stdout.
+printf '#!/bin/sh\necho "S31prudynt $*" >>"$ROOT/calls"\n[ "$1" = start ] && { sleep 600 & echo $! >>"$ROOT/daemons"; }\nexit 0\n' >"$R/etc/init.d/S31prudynt"
 put $T/set/camera OFF
 check "camera OFF: state"               'until_ 10 "[ \"\$(field $T/state camera)\" = OFF ]"'
 check "camera OFF: video stopped"       'grep -q "^S31prudynt stop$" "$R/calls" && [ -e "$R/run/burbumara/standby" ]'
 check "camera OFF: mode Standby"        'until_ 10 "[ \"\$(field $T/sensors mode)\" = Standby ]"'
 put $T/set/camera ON
 check "camera ON: video started"        'until_ 10 "grep -q \"^S31prudynt start$\" \"$R/calls\"" && [ ! -e "$R/run/burbumara/standby" ]'
+check "camera ON: state, daemon left running" 'until_ 10 "[ \"\$(field $T/state camera)\" = ON ]"'
+put $T/set/camera OFF
+check "camera ON: agent still answers"  'until_ 10 "[ \"\$(field $T/state camera)\" = OFF ]"'
+put $T/set/camera ON
+check "camera ON: and back on"          'until_ 10 "[ \"\$(field $T/state camera)\" = ON ]"'
 
 # 5. Firmware update and restart.
 check "update: latest 0.2.0"            'until_ 10 "[ \"\$(field $T/update latest_version)\" = 0.2.0 ]" && [ "$(field $T/update installed_version)" = 0.1.0 ]'
