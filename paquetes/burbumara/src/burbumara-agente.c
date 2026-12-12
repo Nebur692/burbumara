@@ -612,6 +612,8 @@ static const struct { const char *code, *en, *es; } OTA_ERR[] = {
 	                     "no había memoria libre suficiente; no se ha escrito nada" },
 	{ "042-001-141-065", "the download arrived damaged; nothing was written",
 	                     "la descarga llegó estropeada; no se ha escrito nada" },
+	{ "042-001-141-140", "the published version is older than this one; nothing was written",
+	                     "la versión publicada es más antigua que esta; no se ha escrito nada" },
 	{ "042-001-141-142", "internal updater error; nothing was written",
 	                     "fallo interno del actualizador; no se ha escrito nada" },
 	{ "042-001-141-500", "the camera's memory did not keep the new version: recover it with the SD card",

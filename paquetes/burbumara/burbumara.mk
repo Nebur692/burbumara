@@ -4,7 +4,7 @@
 #
 ################################################################################
 
-BURBUMARA_VERSION = 0.1.7
+BURBUMARA_VERSION = 0.1.8
 BURBUMARA_SITE_METHOD = local
 BURBUMARA_SITE = $(BR2_EXTERNAL_THINGINO_PATH)/package/burbumara
 BURBUMARA_LICENSE = GPL-2.0

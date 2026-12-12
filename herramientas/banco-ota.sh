@@ -102,9 +102,9 @@ camera() {
 		echo "STOP: a real system path is left in the updater under test"; exit 3
 	fi
 }
-ota() { # ota <release dir | http URL>: run the update; returns its exit code
+ota() { # ota <release dir | http URL> [older]: run the update; returns its exit code
 	case $1 in http*) u=$1 ;; *) u=file://$1 ;; esac
-	env -i ROOT="$R" PATH="$R/bin" OTA_REBOOT="$R/bin/reboot" "$R/bin/sh" -c "burbumara-ota install $u" >>"$R/out" 2>&1
+	env -i ROOT="$R" PATH="$R/bin" OTA_REBOOT="$R/bin/reboot" "$R/bin/sh" -c "burbumara-ota install $u ${2:-}" >>"$R/out" 2>&1
 }
 # The stage 2 runs detached from stage 1's exec: wait for its result.
 until_() { for _ in $(seq $(($1 * 10))); do eval "$2" && return 0; sleep 0.1; done; return 1; }
@@ -141,6 +141,19 @@ check "other model: refused"             '[ $rc = 1 ] && grep -q "another model"
 camera same; REL=$BASE/rel-same; release "$REL" 0.1.0 $MODEL "$BASE/key"
 ota "$REL"; rc=$?
 check "same version: nothing to do (0)"  '[ $rc = 0 ] && untouched && [ ! -s "$R/calls" ]'
+
+# 4b. An older version (12-12-2026: GitHub's "latest" was older than the
+# camera's): refused before anything is stopped; numbers compare as numbers.
+camera older; REL=$BASE/rel-older; release "$REL" 0.0.10 $MODEL "$BASE/key"
+ota "$REL"; rc=$?
+check "older version: refused (1)"       '[ $rc = 1 ] && grep -q "older than the installed 0.1.0" "$R/out" && code 140'
+check "older version: nothing done"      'untouched && [ ! -s "$R/calls" ]'
+camera newer; echo 0.1.9 >"$R/usr/share/burbumara/version"; REL=$BASE/rel-newer; release "$REL" 0.1.10 $MODEL "$BASE/key"
+ota "$REL"; rc=$?
+check "0.1.10 after 0.1.9: not older"    'grep -q "updating 0.1.9 -> 0.1.10" "$R/out"'
+camera back; REL=$BASE/rel-back; release "$REL" 0.0.9 $MODEL "$BASE/key"
+ota "$REL" older; rc=$?
+check "older on purpose: goes ahead"     'grep -q "updating 0.1.0 -> 0.0.9" "$R/out" && until_ 10 "grep -q ^reboot\$ \"$R/calls\""'
 
 # 5. A part damaged on the way: services back, nothing written.
 camera damaged; REL=$BASE/rel-damaged; release "$REL" 0.2.0 $MODEL "$BASE/key"

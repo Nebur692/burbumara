@@ -4,7 +4,7 @@
     "mic_format": "OPUS",
     "mic_hq": false,
     "mic_noise_suppression": 3,
-    "mic_high_pass_filter": true,
+    "mic_high_pass_filter": false,
     "spk_enabled": true,
     "tap_enabled": false
   },
