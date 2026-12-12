@@ -165,6 +165,10 @@ apply_key() {
 		on)
 			save STANDBY 1; mkdir -p "$RUN"; : >"$RUN/standby"
 			if [ "$now" = 1 ]; then svc S31prudynt stop; svc S10daynightd stop; ir_leds off; fi
+			# The mode is daynightd's, and daynightd is stopped: on waking its
+			# last word would pass for the present (the watchdog put back a
+			# night that had ended hours before, 12-12). Waking, it decides anew.
+			rm -f "$MODE_FILE"
 			log "standby: camera off" ;;
 		off)
 			save STANDBY 0; rm -f "$RUN/standby"

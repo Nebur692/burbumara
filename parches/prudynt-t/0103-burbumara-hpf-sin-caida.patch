@@ -1,0 +1,68 @@
+BurbuMara: the microphone high-pass filter goes through an audio restart,
+like noise suppression, instead of being switched on the running input.
+Switching it live left libimp with a filter IMPAudio::deinit() did not know
+of; the restart that followed in the same request (mic_hq, noise
+suppression) crashed prudynt in ai_record_thread (Mi 2K, 12-12-2026).
+Without the filter in the request the same restart did not crash.
+
+--- a/src/config/JsonAPI.cpp	2026-12-12 13:29:32.694708413 +0100
++++ b/src/config/JsonAPI.cpp	2026-12-12 13:29:42.744699867 +0100
+@@ -617,26 +617,16 @@
+ 
+   add_int("mic_noise_suppression", "audio.mic_noise_suppression", true);
+ 
+-  // mic_high_pass_filter - apply immediately without restart
++  // mic_high_pass_filter: through an audio restart, like noise suppression.
++  // Switching it on the running input left libimp with a filter that
++  // IMPAudio::deinit() did not know of; the restart that followed (another
++  // key in the same request) crashed prudynt in ai_record_thread
++  // (BurbuMara, 12-12-2026).
+   if (JsonValue *v = obj_get(obj, "mic_high_pass_filter")) {
+     if (v->type == JSON_BOOL) {
+       bool enable = v->value.boolean != 0;
+-      if (cfg->set<bool>("audio.mic_high_pass_filter", enable)) {
+-        // Apply to hardware immediately like WS.cpp does
+-        for (int i = 0; i < NUM_AUDIO_CHANNELS; i++) {
+-          if (global_audio[i]) {
+-            IMPAudioIOAttr ioattr;
+-            int ret = IMP_AI_GetPubAttr(i, &ioattr);
+-            if (ret == 0) {
+-              if (enable) {
+-                IMP_AI_EnableHpf(&ioattr);
+-              } else {
+-                IMP_AI_DisableHpf();
+-              }
+-            }
+-          }
+-        }
+-      }
++      if (cfg->set<bool>("audio.mic_high_pass_filter", enable))
++        global_restart_audio = true;
+     }
+     add_key(out, s2, "mic_high_pass_filter");
+     add_bool(out, cfg->get<bool>("audio.mic_high_pass_filter"));
+--- a/src/network/WS.cpp	2026-12-12 13:29:32.695708401 +0100
++++ b/src/network/WS.cpp	2026-12-12 13:29:42.801585395 +0100
+@@ -1050,18 +1050,10 @@
+     u_ctx->flag |= PNT_FLAG_SEPARATOR;
+ 
+     if (ctx->path_match == PNT_AUDIO_MIC_HIGH_PASS_FILTER) {
+-      IMPAudioIOAttr ioattr;
+-      int ret = IMP_AI_GetPubAttr(u_ctx->value, &ioattr);
+-      if (ret == 0) {
+-        if (reason == LEJPCB_VAL_TRUE) {
+-          if (cfg->set<bool>(u_ctx->path, true)) {
+-            ret = IMP_AI_EnableHpf(&ioattr);
+-          }
+-        } else if (reason == LEJPCB_VAL_FALSE) {
+-          if (cfg->set<bool>(u_ctx->path, false)) {
+-            ret = IMP_AI_DisableHpf();
+-          }
+-        }
++      // Through an audio restart (see JsonAPI.cpp, BurbuMara 12-12-2026).
++      if (reason == LEJPCB_VAL_TRUE || reason == LEJPCB_VAL_FALSE) {
++        if (cfg->set<bool>(u_ctx->path, reason == LEJPCB_VAL_TRUE))
++          global_restart_audio = true;
+       }
+       add_json_bool(u_ctx->message, cfg->get<bool>(u_ctx->path));
+     }

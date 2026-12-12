@@ -12,222 +12,16 @@ the host by herramientas/banco-luz.sh):
    the IR's own, or the scene needs much less exposure;
  - every automatic day is on trial: night-dark with the IR off sends it
    back at once and backs off the next attempt (30 s doubling to 5 min);
+ - before an automatic day the IR LEDs go off for a moment and the scene
+   is read on its own light (the IR-off probe, as the vendor firmware
+   does): still dark, no day, and the same back-off;
  - start-up decides on the night threshold alone (the IR is off), with no
    dead zone and no blind fallback to night.
 
---- a/files/daynightd.c
-+++ b/files/daynightd.c
-@@ -34,6 +34,8 @@
- #include <ctype.h>
- #include <math.h>
- 
-+#include "burbu_luz.h"
-+
- /* =========================================================================
-  * Configuration defaults
-  * ========================================================================= */
-@@ -202,6 +204,7 @@
- static daynight_config_t g_config;
- static daynight_state_t  g_state;
- static history_buffer_t  g_history;
-+static luz_t             g_luz;     /* BurbuMara: the day/night decision */
- static volatile sig_atomic_t g_terminate_flag = 0;
- static volatile sig_atomic_t g_reload_flag    = 0;
- static volatile sig_atomic_t g_force_day_flag  = 0;
-@@ -1260,6 +1263,7 @@
- 
-     g_state.running = true;
-     g_state.current_mode = MODE_UNKNOWN;
-+    luz_init(&g_luz);
- 
-     /* Apply initial mode (if configured) before first sensor read.
-        This immediately sets up IRCUT/IR LEDs so the camera isn't in
-@@ -1275,6 +1279,7 @@
-         if (init_mode != MODE_UNKNOWN) {
-             apply_mode(init_mode);
-             g_state.current_mode = init_mode;
-+            luz_switched(&g_luz, (luz_mode_t)init_mode, false);
-             g_state.initial_mode_set = true;
-             g_state.anti_flap_cooldown = 30 / 2;
-             log_message(LOG_INFO, "Initial mode applied: %s (from config)",
-@@ -1314,6 +1319,7 @@
-             if (g_state.current_mode != MODE_DAY) {
-                 apply_mode(MODE_DAY);
-                 g_state.current_mode = MODE_DAY;
-+                luz_switched(&g_luz, LUZ_DAY, false);
-                 g_state.night_count = 0;
-                 g_state.day_count = 0;
-                 g_state.anti_flap_cooldown = anti_flap_iterations / 2;
-@@ -1326,6 +1332,7 @@
-             if (g_state.current_mode != MODE_NIGHT) {
-                 apply_mode(MODE_NIGHT);
-                 g_state.current_mode = MODE_NIGHT;
-+                luz_switched(&g_luz, LUZ_NIGHT, false);
-                 g_state.night_count = 0;
-                 g_state.day_count = 0;
-                 g_state.anti_flap_cooldown = anti_flap_iterations / 2;
-@@ -1387,6 +1394,7 @@
-                                 (held == MODE_DAY) ? "DAY" : "NIGHT");
-                     apply_mode(held);
-                     g_state.current_mode = held;
-+                    luz_switched(&g_luz, (luz_mode_t)held, false);
-                     gettimeofday(&g_state.last_transition, NULL);
-                 }
-                 /* The held mode stands in for the start-up detection. */
-@@ -1396,58 +1404,30 @@
- 
-         /* --- Initial mode detection --- */
-         if (!g_state.initial_mode_set) {
--            daynight_mode_t initial = MODE_UNKNOWN;
-+            /* BurbuMara: the start-up reading is the scene's own light
-+             * (the IR is off), so it decides on the night threshold alone:
-+             * no dead zone to wait out, and no blind fallback to night.
-+             * A start-up day is on trial like any automatic one. */
-             int sig = s.primary_signal;
-             int night_thr = s.night_threshold;
--            int day_thr = s.day_threshold;
--
--            if (sig > night_thr) {
--                initial = MODE_NIGHT;
--            } else if (sig > 0 && sig < day_thr) {
--                initial = MODE_DAY;
--            }
-+            luz_cfg_t lc = { night_thr, g_config.night_count_threshold };
- 
--            bool commit = false;
--            if (initial == MODE_NIGHT) {
--                g_state.initial_day_confirm = 0;
--                commit = (++g_state.initial_night_confirm >= 2);
--            } else if (initial == MODE_DAY) {
--                g_state.initial_night_confirm = 0;
--                commit = (++g_state.initial_day_confirm >= 2);
--            } else {
--                /* Signal in hysteresis dead zone.  If we already have a valid
--                   mode (e.g. transitioning from force mode), preserve it.
--                   On cold boot (current_mode == UNKNOWN) keep counting down
--                   to the fallback. */
--                if (g_state.current_mode != MODE_UNKNOWN) {
--                    g_state.initial_mode_set = true;
--                    g_state.anti_flap_cooldown = anti_flap_iterations / 2;
--                    log_message(LOG_INFO,
--                                "Initial mode: %s (kept, sig=%d in hysteresis zone thr_day=%d thr_night=%d)",
--                                (g_state.current_mode == MODE_DAY) ? "DAY" : "NIGHT",
--                                sig, day_thr, night_thr);
--                }
--                if (g_state.initial_night_confirm > 0) --g_state.initial_night_confirm;
--                if (g_state.initial_day_confirm > 0) --g_state.initial_day_confirm;
--                --g_state.initial_fallback_countdown;
--            }
-+            if (g_luz.mode != LUZ_UNKNOWN)
-+                luz_init(&g_luz);
-+            luz_out_t start = luz_step(&g_luz, &lc, sig, s.wb_rgain, s.wb_bgain);
- 
--            if (commit) {
-+            if (start.target != LUZ_UNKNOWN) {
-+                daynight_mode_t initial = (daynight_mode_t)start.target;
-                 apply_mode(initial);
-                 g_state.current_mode = initial;
-                 g_state.initial_mode_set = true;
-+                luz_switched(&g_luz, start.target, true);
-                 if (initial == MODE_NIGHT)
-                     g_state.anti_flap_cooldown = anti_flap_iterations / 2;
- 
--                log_message(LOG_INFO, "Initial mode: %s (sig=%d, thr_day=%d thr_night=%d)",
--                            (initial == MODE_DAY) ? "DAY" : "NIGHT",
--                            sig, day_thr, night_thr);
--            } else if (g_state.initial_fallback_countdown <= 0) {
--                apply_mode(MODE_NIGHT);
--                g_state.current_mode = MODE_NIGHT;
--                g_state.anti_flap_cooldown = anti_flap_iterations / 2;
--                g_state.initial_mode_set = true;
--                log_message(LOG_WARNING, "Initial detection timeout, defaulting to NIGHT");
-+                log_message(LOG_INFO, "Initial mode: %s (%s, sig=%d thr_night=%d)",
-+                            (initial == MODE_DAY) ? "DAY" : "NIGHT", start.why,
-+                            sig, night_thr);
-             }
- 
-             strncpy(s.daynight_mode,
-@@ -1479,6 +1459,7 @@
-                 log_message(LOG_INFO, "Force mode from config: %s", g_config.force_mode);
-                 apply_mode(forced);
-                 g_state.current_mode = forced;
-+                luz_switched(&g_luz, (luz_mode_t)forced, false);
-                 g_state.night_count = 0;
-                 g_state.day_count = 0;
-                 g_state.anti_flap_cooldown = anti_flap_iterations / 2;
-@@ -1495,38 +1476,26 @@
-         }
-         strncpy(last_force_mode, g_config.force_mode, sizeof(last_force_mode) - 1);
- 
--        /* --- Main hysteresis --- */
-+        /* --- Main decision (BurbuMara, burbu_luz.h) ---
-+         * Day -> night on a dark scene that stands still; night -> day on
-+         * the evidence the IR cannot fake (the colour of the light, or a
-+         * scene much brighter than its own night), never on the IR-lit
-+         * exposure alone. A day that reads night-dark with the IR off goes
-+         * back at once (urgent: no delay, no cooldown) and backs off. */
-         int sig = s.primary_signal;
--        int night_thr = s.night_threshold;
--        int day_thr = s.day_threshold;
--        daynight_mode_t target_mode = g_state.current_mode;
--
--        if (g_state.current_mode == MODE_DAY) {
--            if (sig > night_thr) {
--                if (++g_state.night_count >= g_config.night_count_threshold)
--                    target_mode = MODE_NIGHT;
--            } else {
--                if (g_state.night_count > 0) --g_state.night_count;
--            }
--        } else if (g_state.current_mode == MODE_NIGHT) {
--            if (sig > 0 && sig < day_thr) {
--                if (++g_state.day_count >= g_config.day_count_threshold)
--                    target_mode = MODE_DAY;
--            } else {
--                if (g_state.day_count > 0) --g_state.day_count;
--            }
--        } else {
--            if (sig > night_thr)
--                target_mode = MODE_NIGHT;
--            else if (sig > 0 && sig < day_thr)
--                target_mode = MODE_DAY;
--        }
-+        luz_cfg_t lc = { s.night_threshold, g_config.night_count_threshold };
-+        if (g_luz.mode != (luz_mode_t)g_state.current_mode)
-+            luz_switched(&g_luz, (luz_mode_t)g_state.current_mode, false);
-+        luz_out_t luz = luz_step(&g_luz, &lc, sig, s.wb_rgain, s.wb_bgain);
-+        daynight_mode_t target_mode = (daynight_mode_t)luz.target;
- 
-         /* Apply mode change */
-         if (target_mode != g_state.current_mode && target_mode != MODE_UNKNOWN) {
-             struct timeval now, diff;
-             gettimeofday(&now, NULL);
--            if (g_state.current_mode != MODE_UNKNOWN) {
-+            if (luz.urgent)
-+                g_state.anti_flap_cooldown = 0;
-+            if (g_state.current_mode != MODE_UNKNOWN && !luz.urgent) {
-                 timersub(&now, &g_state.last_transition, &diff);
-                 if (diff.tv_sec < g_config.transition_delay_s) {
-                     log_message(LOG_DEBUG, "Transition delay: %ld/%ds",
-@@ -1547,12 +1516,14 @@
-                                 g_state.anti_flap_cooldown);
-                     g_state.anti_flap_cooldown--;
-                 } else {
--                    log_message(LOG_INFO, "Switch: %s -> %s (sig=%d, nCnt=%d, dCnt=%d)",
-+                    log_message(LOG_INFO, "Switch: %s -> %s (%s; sig=%d rg=%d bg=%d, night baseline sig=%d rg=%d bg=%d)",
-                                 (g_state.current_mode == MODE_DAY) ? "DAY" : "NIGHT",
-                                 (target_mode == MODE_DAY) ? "DAY" : "NIGHT",
--                                sig, g_state.night_count, g_state.day_count);
-+                                luz.why ? luz.why : "-", sig, s.wb_rgain, s.wb_bgain,
-+                                g_luz.base_ev, g_luz.base_r, g_luz.base_b);
-                     apply_mode(target_mode);
-                     g_state.current_mode = target_mode;
-+                    luz_switched(&g_luz, luz.target, true);
-                     gettimeofday(&g_state.last_transition, NULL);
-                     g_state.night_count = 0;
-                     g_state.day_count = 0;
+diff -ruN a/files/burbu_luz.h b/files/burbu_luz.h
 --- a/files/burbu_luz.h
 +++ b/files/burbu_luz.h
-@@ -0,0 +1,235 @@
+@@ -0,0 +1,279 @@
 +/*
 + * burbu_luz.h - day/night decision for cameras with their own IR light
 + *
@@ -431,6 +225,50 @@ the host by herramientas/banco-luz.sh):
 +	return o;
 +}
 +
++/* The IR-off probe, the camera maker's own check of the dawn: before an
++ * automatic day, the IR LEDs go off for a moment (the IR-cut filter stays
++ * as it is) and the scene is read on its own light. Still night-dark: no
++ * day, and the next attempt is held off like a failed day. Lit: the day
++ * goes ahead, on trial as always. The image dims for a second or two,
++ * instead of a whole false day of filter clicks and colour. */
++#define LUZ_PROBE_WAIT_MS  300 /* between readings while the LEDs are off */
++#define LUZ_PROBE_READS     10 /* at most: 3 s */
++
++/* A reading while the LEDs are off: true once the exposure has settled
++ * (two steps in a row within 2 %). prev and run start at 0. */
++static inline bool luz_probe_settled(int *prev, int *run, int sig)
++{
++	if (sig <= 0)
++		return false;
++	if (*prev > 0) {
++		int d = sig > *prev ? sig - *prev : *prev - sig;
++		*run = d <= LUZ_SETTLE ? *run + 1 : 0;
++	}
++	*prev = sig;
++	return *run >= LUZ_SETTLE_RUN;
++}
++
++/* The verdict on the last reading with the LEDs off. */
++static inline bool luz_probe_day(const luz_cfg_t *c, int sig)
++{
++	return sig > 0 && sig <= c->night_thr;
++}
++
++/* The probe found the night: hold off the next try, as after a failed day,
++ * and learn the night again from scratch: with the LEDs back on, the
++ * exposure walks back from the dark, and a reading taken on the way would
++ * pass for a darker night than the real one. */
++static inline void luz_probe_failed(luz_t *l)
++{
++	l->lock_left = l->lock_next ? l->lock_next : LUZ_LOCK_FIRST;
++	l->lock_next = l->lock_left * 2 > LUZ_LOCK_MAX ? LUZ_LOCK_MAX : l->lock_left * 2;
++	l->based = false;
++	l->settle_prev = 0;
++	l->settle_run = 0;
++	l->settle_left = LUZ_SETTLE_MAX;
++	l->gate_run = l->strong_run = l->mild_run = l->drop_run = 0;
++}
++
 +/* One reading. sig: ev_log2 (<= 0: no reading); r, b: white balance gains
 + * (0: not reported). */
 +static inline luz_out_t luz_step(luz_t *l, const luz_cfg_t *c, int sig, int r, int b)
@@ -463,3 +301,254 @@ the host by herramientas/banco-luz.sh):
 +}
 +
 +#endif
+diff -ruN a/files/daynightd.c b/files/daynightd.c
+--- a/files/daynightd.c
++++ b/files/daynightd.c
+@@ -34,6 +34,8 @@
+ #include <ctype.h>
+ #include <math.h>
+ 
++#include "burbu_luz.h"
++
+ /* =========================================================================
+  * Configuration defaults
+  * ========================================================================= */
+@@ -202,6 +204,7 @@
+ static daynight_config_t g_config;
+ static daynight_state_t  g_state;
+ static history_buffer_t  g_history;
++static luz_t             g_luz;     /* BurbuMara: the day/night decision */
+ static volatile sig_atomic_t g_terminate_flag = 0;
+ static volatile sig_atomic_t g_reload_flag    = 0;
+ static volatile sig_atomic_t g_force_day_flag  = 0;
+@@ -1049,6 +1052,33 @@
+     return 0;
+ }
+ 
++/* BurbuMara: the IR-off probe (burbu_luz.h). true: the scene is lit on its
++ * own light, or it cannot be probed (the LEDs are not ours, or the light
++ * tool failed: the day's trial still guards). false: still night, LEDs on. */
++static bool burbu_probe_dawn(const luz_cfg_t *lc)
++{
++    if (!g_config.controls_ir850)
++        return true;
++    if (execute_command("light ir850 off", NULL, 0) != 0)
++        return true;
++    int prev = 0, run = 0, sig = 0;
++    for (int i = 0; i < LUZ_PROBE_READS && !g_terminate_flag; i++) {
++        usleep(LUZ_PROBE_WAIT_MS * 1000);
++        sensor_sample_t p;
++        if (parse_isp(&p) != 0)
++            continue;
++        sig = p.primary_signal;
++        if (luz_probe_settled(&prev, &run, sig))
++            break;
++    }
++    bool day = !g_terminate_flag && luz_probe_day(lc, sig);
++    log_message(LOG_INFO, "IR-off probe: sig=%d thr_night=%d: %s",
++                sig, lc->night_thr, day ? "daylight" : "still night");
++    if (!day)
++        execute_command("light ir850 on", NULL, 0);
++    return day;
++}
++
+ /* =========================================================================
+  * State file writers
+  * ========================================================================= */
+@@ -1260,6 +1290,7 @@
+ 
+     g_state.running = true;
+     g_state.current_mode = MODE_UNKNOWN;
++    luz_init(&g_luz);
+ 
+     /* Apply initial mode (if configured) before first sensor read.
+        This immediately sets up IRCUT/IR LEDs so the camera isn't in
+@@ -1275,6 +1306,7 @@
+         if (init_mode != MODE_UNKNOWN) {
+             apply_mode(init_mode);
+             g_state.current_mode = init_mode;
++            luz_switched(&g_luz, (luz_mode_t)init_mode, false);
+             g_state.initial_mode_set = true;
+             g_state.anti_flap_cooldown = 30 / 2;
+             log_message(LOG_INFO, "Initial mode applied: %s (from config)",
+@@ -1314,6 +1346,7 @@
+             if (g_state.current_mode != MODE_DAY) {
+                 apply_mode(MODE_DAY);
+                 g_state.current_mode = MODE_DAY;
++                luz_switched(&g_luz, LUZ_DAY, false);
+                 g_state.night_count = 0;
+                 g_state.day_count = 0;
+                 g_state.anti_flap_cooldown = anti_flap_iterations / 2;
+@@ -1326,6 +1359,7 @@
+             if (g_state.current_mode != MODE_NIGHT) {
+                 apply_mode(MODE_NIGHT);
+                 g_state.current_mode = MODE_NIGHT;
++                luz_switched(&g_luz, LUZ_NIGHT, false);
+                 g_state.night_count = 0;
+                 g_state.day_count = 0;
+                 g_state.anti_flap_cooldown = anti_flap_iterations / 2;
+@@ -1387,6 +1421,7 @@
+                                 (held == MODE_DAY) ? "DAY" : "NIGHT");
+                     apply_mode(held);
+                     g_state.current_mode = held;
++                    luz_switched(&g_luz, (luz_mode_t)held, false);
+                     gettimeofday(&g_state.last_transition, NULL);
+                 }
+                 /* The held mode stands in for the start-up detection. */
+@@ -1396,58 +1431,30 @@
+ 
+         /* --- Initial mode detection --- */
+         if (!g_state.initial_mode_set) {
+-            daynight_mode_t initial = MODE_UNKNOWN;
++            /* BurbuMara: the start-up reading is the scene's own light
++             * (the IR is off), so it decides on the night threshold alone:
++             * no dead zone to wait out, and no blind fallback to night.
++             * A start-up day is on trial like any automatic one. */
+             int sig = s.primary_signal;
+             int night_thr = s.night_threshold;
+-            int day_thr = s.day_threshold;
++            luz_cfg_t lc = { night_thr, g_config.night_count_threshold };
+ 
+-            if (sig > night_thr) {
+-                initial = MODE_NIGHT;
+-            } else if (sig > 0 && sig < day_thr) {
+-                initial = MODE_DAY;
+-            }
++            if (g_luz.mode != LUZ_UNKNOWN)
++                luz_init(&g_luz);
++            luz_out_t start = luz_step(&g_luz, &lc, sig, s.wb_rgain, s.wb_bgain);
+ 
+-            bool commit = false;
+-            if (initial == MODE_NIGHT) {
+-                g_state.initial_day_confirm = 0;
+-                commit = (++g_state.initial_night_confirm >= 2);
+-            } else if (initial == MODE_DAY) {
+-                g_state.initial_night_confirm = 0;
+-                commit = (++g_state.initial_day_confirm >= 2);
+-            } else {
+-                /* Signal in hysteresis dead zone.  If we already have a valid
+-                   mode (e.g. transitioning from force mode), preserve it.
+-                   On cold boot (current_mode == UNKNOWN) keep counting down
+-                   to the fallback. */
+-                if (g_state.current_mode != MODE_UNKNOWN) {
+-                    g_state.initial_mode_set = true;
+-                    g_state.anti_flap_cooldown = anti_flap_iterations / 2;
+-                    log_message(LOG_INFO,
+-                                "Initial mode: %s (kept, sig=%d in hysteresis zone thr_day=%d thr_night=%d)",
+-                                (g_state.current_mode == MODE_DAY) ? "DAY" : "NIGHT",
+-                                sig, day_thr, night_thr);
+-                }
+-                if (g_state.initial_night_confirm > 0) --g_state.initial_night_confirm;
+-                if (g_state.initial_day_confirm > 0) --g_state.initial_day_confirm;
+-                --g_state.initial_fallback_countdown;
+-            }
+-
+-            if (commit) {
++            if (start.target != LUZ_UNKNOWN) {
++                daynight_mode_t initial = (daynight_mode_t)start.target;
+                 apply_mode(initial);
+                 g_state.current_mode = initial;
+                 g_state.initial_mode_set = true;
++                luz_switched(&g_luz, start.target, true);
+                 if (initial == MODE_NIGHT)
+                     g_state.anti_flap_cooldown = anti_flap_iterations / 2;
+ 
+-                log_message(LOG_INFO, "Initial mode: %s (sig=%d, thr_day=%d thr_night=%d)",
+-                            (initial == MODE_DAY) ? "DAY" : "NIGHT",
+-                            sig, day_thr, night_thr);
+-            } else if (g_state.initial_fallback_countdown <= 0) {
+-                apply_mode(MODE_NIGHT);
+-                g_state.current_mode = MODE_NIGHT;
+-                g_state.anti_flap_cooldown = anti_flap_iterations / 2;
+-                g_state.initial_mode_set = true;
+-                log_message(LOG_WARNING, "Initial detection timeout, defaulting to NIGHT");
++                log_message(LOG_INFO, "Initial mode: %s (%s, sig=%d thr_night=%d)",
++                            (initial == MODE_DAY) ? "DAY" : "NIGHT", start.why,
++                            sig, night_thr);
+             }
+ 
+             strncpy(s.daynight_mode,
+@@ -1479,6 +1486,7 @@
+                 log_message(LOG_INFO, "Force mode from config: %s", g_config.force_mode);
+                 apply_mode(forced);
+                 g_state.current_mode = forced;
++                luz_switched(&g_luz, (luz_mode_t)forced, false);
+                 g_state.night_count = 0;
+                 g_state.day_count = 0;
+                 g_state.anti_flap_cooldown = anti_flap_iterations / 2;
+@@ -1495,38 +1503,27 @@
+         }
+         strncpy(last_force_mode, g_config.force_mode, sizeof(last_force_mode) - 1);
+ 
+-        /* --- Main hysteresis --- */
++        /* --- Main decision (BurbuMara, burbu_luz.h) ---
++         * Day -> night on a dark scene that stands still; night -> day on
++         * the evidence the IR cannot fake (the colour of the light, or a
++         * scene much brighter than its own night), never on the IR-lit
++         * exposure alone; the LEDs go off for a moment to confirm it (the
++         * IR-off probe). A day that reads night-dark with the IR off goes
++         * back at once (urgent: no delay, no cooldown) and backs off. */
+         int sig = s.primary_signal;
+-        int night_thr = s.night_threshold;
+-        int day_thr = s.day_threshold;
+-        daynight_mode_t target_mode = g_state.current_mode;
+-
+-        if (g_state.current_mode == MODE_DAY) {
+-            if (sig > night_thr) {
+-                if (++g_state.night_count >= g_config.night_count_threshold)
+-                    target_mode = MODE_NIGHT;
+-            } else {
+-                if (g_state.night_count > 0) --g_state.night_count;
+-            }
+-        } else if (g_state.current_mode == MODE_NIGHT) {
+-            if (sig > 0 && sig < day_thr) {
+-                if (++g_state.day_count >= g_config.day_count_threshold)
+-                    target_mode = MODE_DAY;
+-            } else {
+-                if (g_state.day_count > 0) --g_state.day_count;
+-            }
+-        } else {
+-            if (sig > night_thr)
+-                target_mode = MODE_NIGHT;
+-            else if (sig > 0 && sig < day_thr)
+-                target_mode = MODE_DAY;
+-        }
++        luz_cfg_t lc = { s.night_threshold, g_config.night_count_threshold };
++        if (g_luz.mode != (luz_mode_t)g_state.current_mode)
++            luz_switched(&g_luz, (luz_mode_t)g_state.current_mode, false);
++        luz_out_t luz = luz_step(&g_luz, &lc, sig, s.wb_rgain, s.wb_bgain);
++        daynight_mode_t target_mode = (daynight_mode_t)luz.target;
+ 
+         /* Apply mode change */
+         if (target_mode != g_state.current_mode && target_mode != MODE_UNKNOWN) {
+             struct timeval now, diff;
+             gettimeofday(&now, NULL);
+-            if (g_state.current_mode != MODE_UNKNOWN) {
++            if (luz.urgent)
++                g_state.anti_flap_cooldown = 0;
++            if (g_state.current_mode != MODE_UNKNOWN && !luz.urgent) {
+                 timersub(&now, &g_state.last_transition, &diff);
+                 if (diff.tv_sec < g_config.transition_delay_s) {
+                     log_message(LOG_DEBUG, "Transition delay: %ld/%ds",
+@@ -1546,13 +1543,19 @@
+                     log_message(LOG_DEBUG, "Skip: anti-flap cooldown %d",
+                                 g_state.anti_flap_cooldown);
+                     g_state.anti_flap_cooldown--;
++                } else if (g_state.current_mode == MODE_NIGHT && target_mode == MODE_DAY &&
++                           !burbu_probe_dawn(&lc)) {
++                    /* Dark without the LEDs: the day was their own light. */
++                    luz_probe_failed(&g_luz);
+                 } else {
+-                    log_message(LOG_INFO, "Switch: %s -> %s (sig=%d, nCnt=%d, dCnt=%d)",
++                    log_message(LOG_INFO, "Switch: %s -> %s (%s; sig=%d rg=%d bg=%d, night baseline sig=%d rg=%d bg=%d)",
+                                 (g_state.current_mode == MODE_DAY) ? "DAY" : "NIGHT",
+                                 (target_mode == MODE_DAY) ? "DAY" : "NIGHT",
+-                                sig, g_state.night_count, g_state.day_count);
++                                luz.why ? luz.why : "-", sig, s.wb_rgain, s.wb_bgain,
++                                g_luz.base_ev, g_luz.base_r, g_luz.base_b);
+                     apply_mode(target_mode);
+                     g_state.current_mode = target_mode;
++                    luz_switched(&g_luz, luz.target, true);
+                     gettimeofday(&g_state.last_transition, NULL);
+                     g_state.night_count = 0;
+                     g_state.day_count = 0;

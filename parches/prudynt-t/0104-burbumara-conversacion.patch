@@ -1,0 +1,280 @@
+BurbuMara: two-way talk as Xiaomi's firmware does it, and a little better.
+
+- Echo cancellation only while the speaker plays (Ingenic AEC, with the
+  camera's /etc/webrtc_profile.ini): the input channel restarts with it on
+  or off and keeps its rate, so the stream downstream does not change.
+- The speaker gets the high-pass filter Xiaomi sets, and a soft limiter:
+  clipping is the echo no canceller removes.
+- The microphone is turned down 6 dB right while the speaker is loud.
+- Metrics: microphone level (dBFS), speaker playing, echo cancellation on,
+  for Home Assistant and for Frigate to leave the talk audio alone.
+
+diff -ruN a/src/audio/AudioWorker.cpp b/src/audio/AudioWorker.cpp
+--- a/src/audio/AudioWorker.cpp	2026-12-12 13:34:41.752946791 +0100
++++ b/src/audio/AudioWorker.cpp	2026-12-12 13:34:33.114051931 +0100
+@@ -1,4 +1,5 @@
+ #include "audio/AudioWorker.hpp"
++#include "audio/BurbuTalk.hpp"
+ 
+ #include "config/Config.hpp"
+ #include "util/Logger.hpp"
+@@ -348,7 +349,43 @@
+                static_cast<size_t>(frame.len));
+ }
+ 
++// BurbuMara (BurbuTalk.hpp): echo cancellation only while the speaker plays,
++// as Xiaomi's firmware does: the channel is restarted with it on or off (the
++// input stays at its rate, so nothing downstream sees a new stream).
++// Ingenic's audio processing runs at 8 and 16 kHz only.
++void AudioWorker::burbu_talk_aec() {
++  int dev = global_audio[encChn]->devId, chn = global_audio[encChn]->aiChn;
++  int rate = global_audio[encChn]->imp_audio->sample_rate;
++  bool want = rate > 0 && rate <= 16000 && cfg->audio.output_enabled && burbu_talk::talking();
++  if (want == (burbu_talk::aec_on.load(std::memory_order_relaxed) != 0))
++    return;
++  IMP_AI_DisableChn(dev, chn);
++  if (!want)
++    IMP_AI_DisableAec(dev, chn);
++  int ret = IMP_AI_EnableChn(dev, chn);
++  if (want && ret == 0)
++    ret = IMP_AI_EnableAec(dev, chn, 0, 0);
++  burbu_talk::aec_on.store(want && ret == 0 ? 1 : 0, std::memory_order_relaxed);
++  LOG_INFO("Echo cancellation " << (want ? "on (speaker playing)" : "off")
++           << (ret == 0 ? "" : " -- failed"));
++}
++
++void AudioWorker::burbu_talk_frame(IMPAudioFrame &frame) {
++  if (frame.bitwidth != 16 || frame.soundmode != AUDIO_SOUND_MODE_MONO)
++    return;
++  int16_t *s = reinterpret_cast<int16_t *>(frame.virAddr);
++  size_t n = frame.len / sizeof(int16_t);
++  if (burbu_talk::loud()) {
++    for (size_t i = 0; i < n; i++)
++      s[i] = (int16_t)(s[i] * burbu_talk::kDuck);
++  }
++  // About a third of a second of smoothing (8 frames of 40 ms).
++  int c = burbu_talk::level_cdb(s, n), old = burbu_talk::mic_cdb.load(std::memory_order_relaxed);
++  burbu_talk::mic_cdb.store(old <= -10000 ? c : old + (c - old) / 8, std::memory_order_relaxed);
++}
++
+ void AudioWorker::process_frame(IMPAudioFrame &frame) {
++  burbu_talk_frame(frame);
+   if (global_audio[encChn]->imp_audio->outChnCnt == 2 &&
+       frame.soundmode == AUDIO_SOUND_MODE_MONO) {
+     size_t sample_size = frame.bitwidth / 8;
+@@ -415,6 +452,7 @@
+         (audio_clients_active || recorder_needs_audio || tap_requests_audio);
+ 
+     if (should_capture_audio) {
++      burbu_talk_aec();
+       if (IMP_AI_PollingFrame(global_audio[encChn]->devId,
+                               global_audio[encChn]->aiChn,
+                               cfg->general.imp_polling_timeout_ms) == 0) {
+diff -ruN a/src/audio/AudioWorker.hpp b/src/audio/AudioWorker.hpp
+--- a/src/audio/AudioWorker.hpp	2026-12-12 13:34:41.752946791 +0100
++++ b/src/audio/AudioWorker.hpp	2026-12-12 13:34:08.415352533 +0100
+@@ -19,6 +19,8 @@
+   void run();
+   void process_audio_frame(IMPAudioFrame &frame);
+   void process_frame(IMPAudioFrame &frame);
++  void burbu_talk_aec();
++  void burbu_talk_frame(IMPAudioFrame &frame);
+   void publishTapFrame(const IMPAudioFrame &frame);
+ 
+   int encChn;
+diff -ruN a/src/audio/BurbuTalk.hpp b/src/audio/BurbuTalk.hpp
+--- a/src/audio/BurbuTalk.hpp	1970-01-01 01:00:00.000000000 +0100
++++ b/src/audio/BurbuTalk.hpp	2026-12-12 13:33:28.781834907 +0100
+@@ -0,0 +1,80 @@
++#ifndef BURBU_TALK_HPP
++#define BURBU_TALK_HPP
++
++// BurbuMara: what the microphone needs to know about the speaker, and what
++// the metrics report about both (two-way talk, 12-12-2026).
++//
++// - speaker_ms: when the speaker last played something audible. While it
++//   is recent the camera is "talking": the microphone runs with echo
++//   cancellation (as Xiaomi's firmware does only then), and the metrics say
++//   so, for Frigate to leave that audio alone.
++// - loud_ms: when the speaker last played something loud; the microphone
++//   is turned down a little right then (what the echo canceller leaves).
++// - mic_cdb: microphone level of the last frame, in hundredths of dBFS.
++
++#include <atomic>
++#include <cmath>
++#include <cstddef>
++#include <cstdint>
++#include <ctime>
++
++namespace burbu_talk {
++
++inline std::atomic<long long> speaker_ms{0};
++inline std::atomic<long long> loud_ms{0};
++inline std::atomic<int> mic_cdb{-10000};
++inline std::atomic<int> aec_on{0};
++
++constexpr long long kTalkHoldMs = 1500; // talking until this long after the last sound
++constexpr long long kLoudHoldMs = 150;
++constexpr int kAudibleCdb = -5000;      // -50 dBFS
++constexpr int kLoudCdb = -2000;         // -20 dBFS
++constexpr float kDuck = 0.5f;           // -6 dB on the microphone while loud
++constexpr int kLimit = 23170;           // -3 dBFS: above it the speaker is soft-limited
++
++inline long long now_ms() {
++  struct timespec ts;
++  clock_gettime(CLOCK_MONOTONIC, &ts);
++  return (long long)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000;
++}
++
++inline bool talking() { return now_ms() - speaker_ms.load(std::memory_order_relaxed) < kTalkHoldMs; }
++inline bool loud() { return now_ms() - loud_ms.load(std::memory_order_relaxed) < kLoudHoldMs; }
++
++// RMS of 16-bit mono samples, in hundredths of dBFS (-10000 = silence).
++inline int level_cdb(const int16_t *s, size_t n) {
++  if (!s || n == 0) return -10000;
++  double acc = 0;
++  for (size_t i = 0; i < n; i++) acc += (double)s[i] * s[i];
++  double rms = std::sqrt(acc / (double)n);
++  if (rms < 1.0) return -10000;
++  return (int)std::lround(2000.0 * std::log10(rms / 32768.0));
++}
++
++// Soft limiter for the small speaker: above kLimit the excess is squeezed
++// into the headroom left, so peaks bend instead of clipping. Clipping is the
++// distortion no echo canceller removes (it is not in the reference).
++inline void limit(int16_t *s, size_t n) {
++  const int room = 32767 - kLimit;
++  for (size_t i = 0; i < n; i++) {
++    int x = s[i], a = x < 0 ? -x : x;
++    if (a <= kLimit) continue;
++    int over = a - kLimit;
++    int y = kLimit + (int)((long long)over * room / (over + room));
++    s[i] = (int16_t)(x < 0 ? -y : y);
++  }
++}
++
++// What the speaker is about to play: limit it, and note when it is audible
++// or loud.
++inline void on_speaker(int16_t *s, size_t n) {
++  limit(s, n);
++  int c = level_cdb(s, n);
++  long long t = now_ms();
++  if (c > kAudibleCdb) speaker_ms.store(t, std::memory_order_relaxed);
++  if (c > kLoudCdb) loud_ms.store(t, std::memory_order_relaxed);
++}
++
++} // namespace burbu_talk
++
++#endif // BURBU_TALK_HPP
+diff -ruN a/src/audio/IMPAudio.cpp b/src/audio/IMPAudio.cpp
+--- a/src/audio/IMPAudio.cpp	2026-12-12 13:34:41.752946791 +0100
++++ b/src/audio/IMPAudio.cpp	2026-12-12 13:34:15.246269396 +0100
+@@ -1,4 +1,5 @@
+ #include "audio/IMPAudio.hpp"
++#include "audio/BurbuTalk.hpp"
+ #if defined(USE_AAC) && USE_AAC
+ #include "audio/codec/AACEncoder.hpp"
+ #endif
+@@ -289,6 +290,13 @@
+   LOG_DEBUG("IMPAudio::deinit()");
+   int ret;
+ 
++  // BurbuMara: echo cancellation the talk turned on (AudioWorker) goes off
++  // with the input, or the next init would find it in libimp's state.
++  if (burbu_talk::aec_on.exchange(0)) {
++    ret = IMP_AI_DisableAec(devId, inChn);
++    LOG_DEBUG_OR_ERROR(ret, "IMP_AI_DisableAec(" << devId << ", " << inChn << ")");
++  }
++
+   if (enabledNs) {
+     ret = IMP_AI_DisableNs();
+     LOG_DEBUG_OR_ERROR(ret, "IMP_AI_DisableNs()");
+diff -ruN a/src/audio/IMPAudioOutput.cpp b/src/audio/IMPAudioOutput.cpp
+--- a/src/audio/IMPAudioOutput.cpp	2026-12-12 13:34:41.752946791 +0100
++++ b/src/audio/IMPAudioOutput.cpp	2026-12-12 13:33:46.222622637 +0100
+@@ -1,5 +1,6 @@
+ #include "audio/IMPAudioOutput.hpp"
+ 
++#include "audio/BurbuTalk.hpp"
+ #include "config/Config.hpp"
+ #include "util/Logger.hpp"
+ 
+@@ -76,6 +77,11 @@
+     LOG_WARN("IMP_AO_FlushChnBuf failed for channel " << channelId);
+   }
+ 
++  if (hpfOn) {
++    IMP_AO_DisableHpf();
++    hpfOn = false;
++  }
++
+   if (IMP_AO_DisableChn(devId, channelId) != 0) {
+     LOG_WARN("IMP_AO_DisableChn failed for channel " << channelId);
+   }
+@@ -159,6 +165,16 @@
+   }
+ 
+   configuredSampleRate = (actualRate > 0) ? actualRate : sampleRate;
++
++  // BurbuMara: the speaker's high-pass filter, as Xiaomi's firmware sets it.
++  // The small speaker cannot play the lows; fed them it distorts, and that
++  // echo is not in the canceller's reference. Ingenic's audio processing
++  // runs at 8 and 16 kHz only.
++  if (configuredSampleRate <= 16000) {
++    hpfOn = IMP_AO_EnableHpf(&attr) == 0;
++    LOG_INFO("AO high-pass filter " << (hpfOn ? "on" : "failed"));
++  }
++
+   LOG_INFO("AO initialised: device=" << devId << " channel=" << channelId
+                                      << " rate=" << configuredSampleRate
+                                      << " Hz"
+@@ -202,7 +218,11 @@
+     return false;
+   }
+ 
+-  const uint8_t *bytePtr = reinterpret_cast<const uint8_t *>(samples);
++  // BurbuMara: limit what the speaker plays and note that it is playing
++  // (BurbuTalk.hpp); the caller's buffer is left as it was.
++  std::vector<int16_t> limited(samples, samples + sampleCount);
++  burbu_talk::on_speaker(limited.data(), limited.size());
++  const uint8_t *bytePtr = reinterpret_cast<const uint8_t *>(limited.data());
+   size_t remainingBytes = sampleCount * sizeof(int16_t);
+ 
+   while (remainingBytes > 0) {
+diff -ruN a/src/audio/IMPAudioOutput.hpp b/src/audio/IMPAudioOutput.hpp
+--- a/src/audio/IMPAudioOutput.hpp	2026-12-12 13:34:41.752946791 +0100
++++ b/src/audio/IMPAudioOutput.hpp	2026-12-12 13:33:46.343621164 +0100
+@@ -39,6 +39,7 @@
+ 
+ private:
+   bool initialized;
++  bool hpfOn = false; // BurbuMara: speaker high-pass filter on
+   int devId;
+   int channelId;
+   int maxFrameBytes;
+diff -ruN a/src/network/IPCServer.cpp b/src/network/IPCServer.cpp
+--- a/src/network/IPCServer.cpp	2026-12-12 13:34:41.753946779 +0100
++++ b/src/network/IPCServer.cpp	2026-12-12 13:34:26.184136272 +0100
+@@ -1,4 +1,5 @@
+ #include "network/IPCServer.hpp"
++#include "audio/BurbuTalk.hpp"
+ #include "video/JPEGWorker.hpp"
+ #include "config/JsonAPI.hpp" // JSON processing via jct
+ #include "util/Logger.hpp"
+@@ -972,6 +973,16 @@
+                  c, act, c, age);
+         write(fd, line, strlen(line));
+       }
++      // Two-way talk and the microphone level (BurbuTalk.hpp).
++      int cdb = burbu_talk::mic_cdb.load(std::memory_order_relaxed);
++      snprintf(line, sizeof(line),
++               "burbumara_mic_level_dbfs %.1f\n"
++               "burbumara_speaker_active %d\n"
++               "burbumara_aec_active %d\n",
++               cdb / 100.0,
++               burbu_talk::talking() ? 1 : 0,
++               burbu_talk::aec_on.load(std::memory_order_relaxed));
++      write(fd, line, strlen(line));
+     }
+ 
+     // Day/Night live --- sourced from daynightd files

@@ -128,7 +128,9 @@ check "set: IR off at night: LEDs off"   '[ "$(rc IR_LEDS off)" = 0 ] && [ "$(st
 : >"$R/calls"
 check "set: codec restarts the video"    '[ "$(rc CODEC_CH0 h264)" = 0 ] && [ "$(st CODEC_CH0)" = h264 ] && grep -q "^S31prudynt restart$" "$R/calls"'
 : >"$R/calls"
+echo night >"$R/mode"       # MODE_FILE points here since the IR case
 check "standby on: stops video and IR"   '[ "$(rc STANDBY ON)" = 0 ] && [ -e "$R/run/burbumara/standby" ] && grep -q "^S31prudynt stop$" "$R/calls" && grep -q "^S10daynightd stop$" "$R/calls" && grep -q "^light ir850 off$" "$R/calls" && [ "$(st STANDBY)" = 1 ]'
+check "standby on: mode forgotten (12-12)" '[ ! -e "$R/mode" ]'
 : >"$R/calls"
 check "standby: changes kept, not live"  '[ "$(rc DETECT_RES 1280x720)" = 0 ] && [ "$(st DETECT_RES)" = 1280x720 ] && [ ! -s "$R/calls" ]'
 rm -f "$R/run/burbumara/standby"; run "$R" burbumara-conf early

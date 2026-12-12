@@ -63,16 +63,33 @@ camera() {
 		-DPRUDYNT_SOCK="\"$R/prudynt.sock\"" -DRUN_DIR="\"$R/run/burbumara\"" \
 		-DMODE_FILE="\"$R/run/thingino/daynight_mode\"" -DWIFI_IF='"lo"' \
 		-DLATEST_URL="\"file://$R/latest.json\"" -DREBOOT_CMD="\"$R/reboot\"" -DFIRST_CHECK=1 \
+		-DPLAY_FIFO="\"$R/play\"" -DPLAY_CTRL="\"$R/playctl\"" -DCHIME_FILE="\"$R/timbre.wav\"" \
 		|| { echo "FAIL  build (gcc -Wall -Wextra -Werror)"; exit 1; }
 }
 agent() { "$R/agente" & AGENT=$!; PIDS="$PIDS $AGENT"; }
+
+# The streamer's side of the speaker and the meter: its two player pipes
+# (held open read-write, so a reader is always there) and its metrics socket,
+# which answers with whatever $R/metrics says.
+speaker() {
+	mkfifo "$R/play" "$R/playctl"
+	cat <>"$R/play" >>"$R/played" & echo $! >>"$R/daemons"
+	cat <>"$R/playctl" >>"$R/played" & echo $! >>"$R/daemons"
+	printf 'prudynt_stream_fps{stream="0"} 20\nburbumara_mic_level_dbfs -42.4\nburbumara_speaker_active 0\n' >"$R/metrics"
+	python3 -c '
+import socket, sys
+s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(4)
+while True:
+    c, _ = s.accept(); c.recv(64); c.sendall(open(sys.argv[2], "rb").read()); c.close()
+' "$R/prudynt.sock" "$R/metrics" & echo $! >>"$R/daemons"
+}
 
 ID=burbumara_000000          # the MAC of "lo" is all zeros
 T=burbumara/$ID
 DISC=homeassistant/device/$ID/config
 
 broker
-camera en ""
+camera en ""; speaker
 check "build: no warnings with -Werror"  '[ -x "$R/agente" ]'
 agent
 
@@ -81,7 +98,7 @@ check "online after connecting"         'until_ 10 "[ \"\$(get $T/availability)\
 get $DISC >"$BASE/disc.json"
 check "discovery is valid JSON"         'python3 -c "import json; json.load(open(\"$BASE/disc.json\"))"'
 n=$(python3 -c "import json; print(len(json.load(open('$BASE/disc.json'))['cmps']))" 2>/dev/null)
-check "discovery: 24 entities"           '[ "$n" = 24 ]'
+check "discovery: 29 entities"           '[ "$n" = 29 ]'
 check "discovery: English names"        'grep -q "\"Camera\"" "$BASE/disc.json" && grep -q "\"Day/night\"" "$BASE/disc.json"'
 check "discovery: model and version"    'grep -q "Test camera (T31N)" "$BASE/disc.json" && grep -q "\"sw\":\"0.1.0\"" "$BASE/disc.json"'
 # The root password box is the only "pass" allowed: write only, never a value.
@@ -126,6 +143,24 @@ put $T/set/root_pass corta; put $T/set/root_pass "con espacios dentro"; sleep 1
 check "root pass: bad ones refused"     '[ "$(cat $R/etc/shadow)" = root:Desde.HA-123 ]'
 check "root pass: never published"      '! mosquitto_sub -p $PORT -t "$T/#" -W 2 2>/dev/null | grep -q "Desde.HA"'
 
+# 3c. The speaker and the microphone from Home Assistant.
+check "discovery: speaker entities"     'python3 -c "import json,sys; c=json.load(open(\"$BASE/disc.json\"))[\"cmps\"]; sys.exit(not (c[\"play\"][\"p\"]==\"text\" and c[\"chime\"][\"p\"]==\"button\" and c[\"stop_sound\"][\"p\"]==\"button\" and c[\"talk\"][\"p\"]==\"binary_sensor\" and c[\"sound_level\"][\"unit_of_meas\"]==\"dBFS\"))"'
+check "sensors: sound level -42 dBFS"   '[ "$(field $T/sensors sound_level)" = -42 ]'
+put $T/cmd/play "https://ha.local/api/tts_proxy/hola.mp3"
+check "play: URL to the player"         'until_ 5 "grep -qx \"PLAY url=https://ha.local/api/tts_proxy/hola.mp3\" \"$R/played\""'
+put $T/cmd/play "http://ha.local/a.mp3 vol=100"; put $T/cmd/play "ftp://ha.local/a.mp3"
+put $T/cmd/play "$(printf 'http://ha.local/a.mp3\nSTOP')"; sleep 1
+check "play: spaces, newlines, non-http ignored" '[ $(wc -l <"$R/played") = 1 ]'
+put $T/cmd/chime PRESS
+check "chime: the chime file"           'until_ 5 "grep -qx \"PLAY path=$R/timbre.wav\" \"$R/played\""'
+put $T/cmd/stop PRESS
+check "stop: to the control pipe"       'until_ 5 "grep -qx STOP \"$R/played\""'
+check "talk: OFF at first (retained)"   '[ "$(get $T/talk)" = OFF ]'
+sed -i 's/speaker_active 0/speaker_active 1/' "$R/metrics"
+check "talk: ON while the speaker plays" 'until_ 6 "[ \"\$(get $T/talk)\" = ON ]"'
+sed -i 's/speaker_active 1/speaker_active 0/' "$R/metrics"
+check "talk: OFF again"                 'until_ 6 "[ \"\$(get $T/talk)\" = OFF ]"'
+
 # 4. The Camera switch: standby.
 : >"$R/calls"
 # The real init script leaves prudynt and daynightd running with the agent's
@@ -136,6 +171,8 @@ put $T/set/camera OFF
 check "camera OFF: state"               'until_ 10 "[ \"\$(field $T/state camera)\" = OFF ]"'
 check "camera OFF: video stopped"       'grep -q "^S31prudynt stop$" "$R/calls" && [ -e "$R/run/burbumara/standby" ]'
 check "camera OFF: mode Standby"        'until_ 10 "[ \"\$(field $T/sensors mode)\" = Standby ]"'
+n=$(wc -l <"$R/played"); put $T/cmd/chime PRESS; sleep 1
+check "camera OFF: speaker ignored"     '[ $(wc -l <"$R/played") = $n ]'
 put $T/set/camera ON
 check "camera ON: video started"        'until_ 10 "grep -q \"^S31prudynt start$\" \"$R/calls\"" && [ ! -e "$R/run/burbumara/standby" ]'
 check "camera ON: state, daemon left running" 'until_ 10 "[ \"\$(field $T/state camera)\" = ON ]"'

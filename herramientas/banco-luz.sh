@@ -14,7 +14,8 @@
 # moving, a false day that must go back at once and back off, start-up in
 # half light, start-up with the IR lit, no colour reported, colour noise,
 # exposure still walking after the IR comes on, a darker night than the
-# one learnt, a day forced by hand, and the threshold itself.
+# one learnt, a day forced by hand, the threshold itself, and the IR-off
+# probe before a day (a lasting and a passing reflection, and dawn).
 # Prints OK/FAIL per case and exits 1 if any case fails.
 #
 # BurbuMara (c) Nebur692 - GPL-2.0
@@ -66,6 +67,8 @@ typedef struct {
 	int mode, cool, since, t;
 	int to_day, to_night, urgent, last_switch_t;
 	int days_failed; /* days that went back within 10 s */
+	int probe;       /* the IR-off probe runs before an automatic day */
+	int probes, probes_failed;
 	int sig, r, b;
 	const char *why;
 } sim_t;
@@ -133,6 +136,15 @@ static void tick(sim_t *s, const scene_t *sc)
 		if (s->cool > 0) {
 			s->cool--;
 			return;
+		}
+		/* The IR-off probe: the LEDs off a moment, the scene on its own light. */
+		if (s->probe && s->mode == LUZ_NIGHT && o.target == LUZ_DAY) {
+			s->probes++;
+			if (!luz_probe_day(&s->c, to_log2(sc->amb))) {
+				s->probes_failed++;
+				luz_probe_failed(&s->l);
+				return;
+			}
 		}
 		do_switch(s, o);
 		s->cool = 30;
@@ -401,6 +413,51 @@ int main(void)
 		check("no reading: nothing changes", o.target == LUZ_DAY, "a reading of 0 decided");
 	}
 
+
+	/* 16. The IR-off probe before every automatic day. */
+	{
+		/* A lasting reflection: the probe reads the dark, no day at all,
+		 * and the night learnt again with the reflection in it. */
+		sim_start(&s); s.probe = 1; sc = window_night();
+		run(&s, &sc, 120);
+		sc.ir = 60;
+		run(&s, &sc, 3600);
+		snprintf(d, sizeof d, "days=%d nights=%d probes=%d failed=%d mode=%d", s.to_day, s.to_night, s.probes, s.probes_failed, s.mode);
+		check("probe: lasting reflection, no false day, one probe", s.to_day == 0 && s.to_night == 1 && s.probes == 1 && s.probes_failed == 1 && s.mode == LUZ_NIGHT, d);
+
+		/* A reflection that comes and goes: never a day, the probes back off. */
+		sim_start(&s); s.probe = 1; sc = window_night();
+		run(&s, &sc, 120);
+		for (int i = 0; i < 3600; i++) {
+			sc.ir = (i % 60) < 20 ? 60 : 125;
+			tick(&s, &sc);
+		}
+		snprintf(d, sizeof d, "days=%d probes=%d failed=%d lock_next=%d", s.to_day, s.probes, s.probes_failed, s.l.lock_next);
+		check("probe: passing reflection, never a day", s.to_day == 0 && s.mode == LUZ_NIGHT, d);
+		check("probe: backs off (<= 16 probes an hour)", s.probes <= 16 && s.probes == s.probes_failed, d);
+		sc.ir = 125; sc.amb = 20;
+		run(&s, &sc, 400);
+		snprintf(d, sizeof d, "mode=%d days=%d failed=%d lock_next=%d", s.mode, s.to_day, s.days_failed, s.l.lock_next);
+		check("probe: real daylight later still wins, back-off reset", s.mode == LUZ_DAY && s.to_day == 1 && s.days_failed == 0 && s.l.lock_next == 0, d);
+
+		/* Dawn: one probe, it passes, and the day holds as before. */
+		sim_start(&s); s.probe = 1; sc = window_night();
+		run(&s, &sc, 600);
+		int t_day = -1; double amb_day = 0;
+		ramp(&s, &sc, 300000, 20, 3600, &t_day, &amb_day);
+		run(&s, &sc, 600);
+		snprintf(d, sizeof d, "days=%d probes=%d failed=%d amb at day=%.0f", s.to_day, s.probes, s.probes_failed, amb_day);
+		check("probe: dawn passes at the first probe and holds", s.mode == LUZ_DAY && s.to_day == 1 && s.probes == 1 && s.probes_failed == 0 && s.days_failed == 0, d);
+		check("probe: dawn still comes while the morning is dim (exposure > 150)", amb_day > 150, d);
+
+		/* Settling while the LEDs are off: walking readings do not count. */
+		int prev = 0, runs = 0, at = -1;
+		int walk[] = { 900000, 800000, 700000, 650000, 650100, 650200, 650200 };
+		for (int i = 0; i < 7; i++)
+			if (luz_probe_settled(&prev, &runs, walk[i]) && at < 0) at = i;
+		snprintf(d, sizeof d, "settled at reading %d", at);
+		check("probe: settles on two still steps, not before", at == 5, d);
+	}
 	printf("%s\n", fails ? "SOME CASES FAILED" : "ALL OK");
 	return fails ? 1 : 0;
 }

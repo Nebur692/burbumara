@@ -4,7 +4,7 @@
 #
 ################################################################################
 
-BURBUMARA_VERSION = 0.1.6
+BURBUMARA_VERSION = 0.1.7
 BURBUMARA_SITE_METHOD = local
 BURBUMARA_SITE = $(BR2_EXTERNAL_THINGINO_PATH)/package/burbumara
 BURBUMARA_LICENSE = GPL-2.0
@@ -43,6 +43,7 @@ define BURBUMARA_INSTALL_TARGET_CMDS
 	$(INSTALL) -D -m 0755 $(@D)/burbumara-firma $(TARGET_DIR)/usr/sbin/burbumara-firma
 	$(INSTALL) -D -m 0755 $(@D)/files/burbumara-ota $(TARGET_DIR)/usr/sbin/burbumara-ota
 	$(INSTALL) -D -m 0644 $(@D)/files/burbumara.conf.example $(TARGET_DIR)/usr/share/burbumara/burbumara.conf.example
+	$(INSTALL) -D -m 0644 $(@D)/files/timbre.wav $(TARGET_DIR)/usr/share/burbumara/timbre.wav
 	echo "$(BURBUMARA_VERSION)" >$(TARGET_DIR)/usr/share/burbumara/version
 	echo "$(BURBUMARA_REPO)" >$(TARGET_DIR)/usr/share/burbumara/repo
 endef

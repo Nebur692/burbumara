@@ -16,6 +16,9 @@
  *   BASE/set/<entity>       commands from Home Assistant
  *   BASE/cmd/restart        PRESS: reboot the camera
  *   BASE/cmd/update         install: start the firmware update
+ *   BASE/cmd/play           an http(s) URL for the speaker
+ *   BASE/cmd/chime          PRESS: the chime;  BASE/cmd/stop  PRESS: silence
+ *   BASE/talk               ON while the speaker plays (two-way talk), retained
  *
  * BurbuMara (c) Nebur692 - GPL-2.0
  */
@@ -88,8 +91,19 @@
 #ifndef FIRST_CHECK
 #define FIRST_CHECK   60            /* first update check, s after start */
 #endif
+#ifndef PLAY_FIFO
+#define PLAY_FIFO     "/run/prudynt/audio_out"        /* prudynt: PLAY url=… / path=… */
+#endif
+#ifndef PLAY_CTRL
+#define PLAY_CTRL     "/run/prudynt/audio_out_ctrl"   /* prudynt: STOP */
+#endif
+#ifndef CHIME_FILE
+#define CHIME_FILE    "/usr/share/burbumara/timbre.wav"
+#endif
 #define KEEPALIVE     60
 #define SENSOR_EVERY  60
+#define TALK_EVERY    2             /* s between looks at "is the speaker playing" */
+#define PLAY_URL_MAX  255
 #define UPDATE_EVERY  (6 * 3600)
 
 /* ------------------------------------------------------------------ */
@@ -523,6 +537,13 @@ static void sensors_json(buf_t *b)
 		if (b->n > 1) bput(b, ",", 1);
 		bprintf(b, "\"fps_main\":%d,\"fps_detect\":%d", a0 == 0 ? 0 : (f0 < 0 ? 0 : f0),
 			a1 == 0 ? 0 : (f1 < 0 ? 0 : f1));
+		/* Microphone level, dBFS (prudynt's BurbuMara metric). */
+		const char *p = strstr(m, "burbumara_mic_level_dbfs ");
+		if (p) {
+			double db = atof(p + 25);
+			if (db < -99) db = -99;
+			bprintf(b, ",\"sound_level\":%.0f", db);
+		}
 	}
 
 	/* Video restarts by the watchdog since boot (one line each). */
@@ -821,12 +842,27 @@ static void publish_discovery(void)
 		{ "video_restarts", "Video restarts", "Reinicios del vídeo",
 		  "\"stat_cla\":\"total_increasing\",\"ic\":\"mdi:restart-alert\"" },
 		{ "mode", "Mode", "Modo", "\"ic\":\"mdi:weather-night\"" },
+		{ "sound_level", "Sound level", "Nivel de sonido",
+		  "\"unit_of_meas\":\"dBFS\",\"stat_cla\":\"measurement\",\"ic\":\"mdi:waveform\"" },
 	};
 	for (size_t i = 0; i < sizeof S / sizeof S[0]; i++)
 		bprintf(&b, ",\"%s\":{\"p\":\"sensor\",\"name\":\"%s\",\"uniq_id\":\"%s_%s\","
 			"\"stat_t\":\"%s/sensors\",\"val_tpl\":\"{{value_json.%s}}\",%s%s}",
 			S[i].obj, nm(S[i].en, S[i].es), C.id, S[i].obj, B, S[i].obj, S[i].extra,
-			strcmp(S[i].obj, "mode") ? ",\"ent_cat\":\"diagnostic\"" : "");
+			strcmp(S[i].obj, "mode") && strcmp(S[i].obj, "sound_level") ? ",\"ent_cat\":\"diagnostic\"" : "");
+
+	/* The speaker: play a sound or a voice message (a URL Home Assistant
+	 * serves, e.g. its text-to-speech), a chime, stop; and whether it is
+	 * playing right now (also for Frigate, to leave that audio alone). */
+	bprintf(&b, ",\"play\":{\"p\":\"text\",\"name\":\"%s\",\"uniq_id\":\"%s_play\","
+		"\"ic\":\"mdi:play-box-outline\",\"cmd_t\":\"%s/cmd/play\",\"min\":0,\"max\":%d}",
+		nm("Play (URL)", "Reproducir (URL)"), C.id, B, PLAY_URL_MAX);
+	bprintf(&b, ",\"chime\":{\"p\":\"button\",\"name\":\"%s\",\"uniq_id\":\"%s_chime\","
+		"\"ic\":\"mdi:bell-ring\",\"cmd_t\":\"%s/cmd/chime\"}", nm("Chime", "Timbre"), C.id, B);
+	bprintf(&b, ",\"stop_sound\":{\"p\":\"button\",\"name\":\"%s\",\"uniq_id\":\"%s_stop_sound\","
+		"\"ic\":\"mdi:stop\",\"cmd_t\":\"%s/cmd/stop\"}", nm("Stop sound", "Parar sonido"), C.id, B);
+	bprintf(&b, ",\"talk\":{\"p\":\"binary_sensor\",\"name\":\"%s\",\"uniq_id\":\"%s_talk\","
+		"\"ic\":\"mdi:account-voice\",\"stat_t\":\"%s/talk\"}", nm("Speaking", "Hablando"), C.id, B);
 
 	bprintf(&b, ",\"firmware\":{\"p\":\"update\",\"name\":\"Firmware\",\"uniq_id\":\"%s_firmware\","
 		"\"dev_cla\":\"firmware\",\"stat_t\":\"%s/update\",\"cmd_t\":\"%s/cmd/update\","
@@ -862,6 +898,8 @@ static void publish_update(void)
 	free(b.s);
 }
 
+static void publish_talk(int force);
+
 static void publish_all(void)
 {
 	char topic[96];
@@ -871,6 +909,67 @@ static void publish_all(void)
 	publish_part("state", state_json, &last_state, 1);
 	publish_part("sensors", sensors_json, &last_sensors, 1);
 	publish_update();
+	publish_talk(1);
+}
+
+/* One line to prudynt's player. Non-blocking: no prudynt (standby, a
+ * restart) means no reader, and the agent must not wait for one. */
+static int to_player(const char *fifo, const char *line)
+{
+	int fd = open(fifo, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+	if (fd < 0) { lg(LOG_WARNING, "speaker: the video process is not listening"); return -1; }
+	size_t n = strlen(line);
+	int ok = write(fd, line, n) == (ssize_t)n;
+	close(fd);
+	return ok ? 0 : -1;
+}
+
+/* What Home Assistant may ask the speaker to play: an http(s) URL, one word
+ * (the player reads "PLAY url=..." up to the next space or line end, so a
+ * space or a control character would let a payload add its own commands). */
+static int play_url_ok(const char *u)
+{
+	if (strncmp(u, "http://", 7) && strncmp(u, "https://", 8)) return 0;
+	for (const unsigned char *p = (const unsigned char *)u; *p; p++)
+		if (*p <= ' ' || *p == 0x7f) return 0;
+	return strlen(u) <= PLAY_URL_MAX;
+}
+
+static void on_play(const char *what, const char *payload)
+{
+	char line[PLAY_URL_MAX + 32];
+	if (access(RUN_DIR "/standby", F_OK) == 0) {
+		lg(LOG_INFO, "speaker: %s ignored, the camera is off", what);
+		return;
+	}
+	if (!strcmp(what, "play")) {
+		if (!play_url_ok(payload)) { lg(LOG_WARNING, "speaker: not an http(s) URL, ignored"); return; }
+		snprintf(line, sizeof line, "PLAY url=%s\n", payload);
+		to_player(PLAY_FIFO, line);
+		lg(LOG_NOTICE, "speaker: playing a sound from Home Assistant");
+	} else if (!strcmp(what, "chime") && !strcmp(payload, "PRESS")) {
+		to_player(PLAY_FIFO, "PLAY path=" CHIME_FILE "\n");
+	} else if (!strcmp(what, "stop") && !strcmp(payload, "PRESS")) {
+		to_player(PLAY_CTRL, "STOP\n");
+	}
+}
+
+/* Speaking: prudynt says when its speaker played something audible in the
+ * last moment. Published on change, retained (Frigate reads it too). */
+static void publish_talk(int force)
+{
+	static int last = -1;
+	char m[4096];
+	int on = 0;
+	if (access(RUN_DIR "/standby", F_OK) != 0 && prudynt_metrics(m, sizeof m) > 0) {
+		const char *p = strstr(m, "burbumara_speaker_active ");
+		on = p && atoi(p + 25) == 1;
+	}
+	if (force || on != last) {
+		char t[96];
+		snprintf(t, sizeof t, "%s/talk", C.base);
+		if (publish(t, on ? "ON" : "OFF", 1) == 0) last = on;
+	}
 }
 
 /* A command from Home Assistant: entity + payload -> burbumara-conf set. */
@@ -930,7 +1029,7 @@ static void on_publish(const unsigned char *p, size_t len)
 	if (len < 2) return;
 	size_t tl = ((size_t)p[0] << 8) | p[1];
 	if (tl + 2 > len || tl >= 128) return;
-	char topic[128], payload[64];
+	char topic[128], payload[PLAY_URL_MAX + 1];
 	memcpy(topic, p + 2, tl);
 	topic[tl] = 0;
 	size_t pl = len - 2 - tl;
@@ -970,6 +1069,9 @@ static void on_publish(const unsigned char *p, size_t len)
 			check_latest();
 			publish_update();
 		}
+	} else if (!strncmp(topic, C.base, bl) && (!strcmp(topic + bl, "/cmd/play") ||
+		!strcmp(topic + bl, "/cmd/chime") || !strcmp(topic + bl, "/cmd/stop"))) {
+		on_play(topic + bl + 5, payload);
 	}
 }
 
@@ -1019,7 +1121,7 @@ int main(void)
 	refresh_conf_state();
 
 	int wait_s = 5;
-	time_t next_sensors = 0, next_update = mono() + FIRST_CHECK, next_try = 0;
+	time_t next_sensors = 0, next_update = mono() + FIRST_CHECK, next_try = 0, next_talk = 0;
 	while (!stop) {
 		time_t now = mono();
 		if (sock < 0) {
@@ -1052,6 +1154,10 @@ int main(void)
 		if (now >= next_sensors) {
 			next_sensors = now + SENSOR_EVERY;
 			publish_part("sensors", sensors_json, &last_sensors, 0);
+		}
+		if (now >= next_talk) {
+			next_talk = now + TALK_EVERY;
+			publish_talk(0);
 		}
 		if (now >= next_update) {
 			next_update = now + UPDATE_EVERY;

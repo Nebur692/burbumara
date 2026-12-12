@@ -2,7 +2,9 @@
   "audio": {
     "mic_enabled": true,
     "mic_format": "OPUS",
-    "mic_hq": true,
+    "mic_hq": false,
+    "mic_noise_suppression": 3,
+    "mic_high_pass_filter": true,
     "spk_enabled": true,
     "tap_enabled": false
   },
