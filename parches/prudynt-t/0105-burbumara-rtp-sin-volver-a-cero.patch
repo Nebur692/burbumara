@@ -1,0 +1,202 @@
+BurbuMara: RTP timestamps that never go back to 0.
+
+- Each RTSP session takes its RTP origin from the wall clock, read once at
+  PLAY; the stream then advances on the encoder's own timestamps, so a clock
+  step during the session changes nothing. RTP-Info, the first RTCP SR and
+  the first packet carry the same origin (no SR with rtptime 0).
+- A new session, a restart of the streamer or of the camera continue forward
+  by the real time gone: a recorder that stays attached to a restreamer while
+  it reconnects no longer sees time go back (ffmpeg then wrote 0.067 s
+  segments for as long as the previous session had lasted).
+- The RTSP port opens once ntpd has set the clock, or 60 s after boot at the
+  latest, so no session starts from the build date the camera boots with.
+
+diff -ruN a/src/network/rtsp/BurbuReloj.hpp b/src/network/rtsp/BurbuReloj.hpp
+--- a/src/network/rtsp/BurbuReloj.hpp	1970-01-01 01:00:00.000000000 +0100
++++ b/src/network/rtsp/BurbuReloj.hpp	2026-12-12 19:48:54.221889715 +0100
+@@ -0,0 +1,59 @@
++#pragma once
++// BurbuMara: RTP timestamps that never go back to 0.
++//
++// Every RTSP session used to start its RTP timestamps at 0. A recorder that
++// stays attached to a restreamer (go2rtc) while the restreamer reconnects to
++// the camera then sees the timestamps jump back by as long as the previous
++// session lasted, and ffmpeg "fixes" it with +1 tick per frame: recordings
++// made of 0.067 s segments for that long.
++//
++// Now each session takes its RTP origin from the wall clock, read once at
++// PLAY (the stream then advances on the encoder's monotonic timestamps, so a
++// clock step during the session changes nothing). A new session, a restart
++// of the streamer or of the camera continue forward by the real time gone.
++// The RTSP port opens once the clock is set by NTP, or 60 s after boot at
++// the latest, so a session never starts from the build date.
++
++#include <cstdint>
++#include <ctime>
++#include <unistd.h>
++
++#ifndef BURBU_RELOJ_SYNC_FILE
++#define BURBU_RELOJ_SYNC_FILE "/run/sync_success" /* written by ntpd's callback */
++#endif
++#ifndef BURBU_RELOJ_MAX_WAIT_S
++#define BURBU_RELOJ_MAX_WAIT_S 60 /* since boot: then open anyway */
++#endif
++
++namespace burbu_reloj {
++
++// RTP timestamp, at clock rate `rate`, of the wall-clock instant `wall_us`
++// (microseconds since the epoch), modulo 2^32. Whole seconds and the
++// remainder are scaled apart: wall_us * 90000 does not fit in 64 bits.
++inline uint32_t rtpBase(int64_t wall_us, uint32_t rate) {
++    if (wall_us < 0) wall_us = 0;
++    uint64_t sec = static_cast<uint64_t>(wall_us) / 1000000ULL;
++    uint64_t rem = static_cast<uint64_t>(wall_us) % 1000000ULL;
++    return static_cast<uint32_t>(sec * rate + rem * rate / 1000000ULL);
++}
++
++inline int64_t wallNowUs() {
++    struct timespec t;
++    clock_gettime(CLOCK_REALTIME, &t);
++    return static_cast<int64_t>(t.tv_sec) * 1000000LL + t.tv_nsec / 1000;
++}
++
++// May the RTSP port open? Once the clock is synced, or BURBU_RELOJ_MAX_WAIT_S
++// seconds after boot (a camera without NTP must still stream).
++inline bool clockReady(const char *syncFile, int64_t secondsSinceBoot,
++                       int64_t maxWaitS) {
++    return access(syncFile, F_OK) == 0 || secondsSinceBoot >= maxWaitS;
++}
++
++inline int64_t secondsSinceBoot() {
++    struct timespec t;
++    clock_gettime(CLOCK_BOOTTIME, &t);
++    return static_cast<int64_t>(t.tv_sec);
++}
++
++} // namespace burbu_reloj
+diff -ruN a/src/network/rtsp/RtspServer.cpp b/src/network/rtsp/RtspServer.cpp
+--- a/src/network/rtsp/RtspServer.cpp	2026-12-12 19:48:23.905254665 +0100
++++ b/src/network/rtsp/RtspServer.cpp	2026-12-12 19:48:54.837882300 +0100
+@@ -10,6 +10,7 @@
+ #include "network/rtsp/SdpGenerator.hpp"
+ #include "network/rtsp/RtspUtils.hpp"
+ #include "network/rtsp/BurbuRtp.hpp"
++#include "network/rtsp/BurbuReloj.hpp"
+ #include "util/Logger.hpp"
+ #include "util/heap.hpp"
+ #include "stream/globals.hpp"
+@@ -288,13 +289,9 @@
+         return false;
+     }
+ 
+-    if (listen(serverFd_, MAX_CLIENTS) < 0) {
+-        LOG_ERROR("listen() failed: " << strerror(errno));
+-        close(serverFd_);
+-        serverFd_ = -1;
+-        return false;
+-    }
+-
++    // BurbuMara: listen() waits in the event loop for the clock (NTP or
++    // BURBU_RELOJ_MAX_WAIT_S after boot): a session must not take its RTP
++    // origin from the build date the camera boots with.
+     setNonBlocking(serverFd_);
+ 
+     running_.store(true);
+@@ -331,6 +328,23 @@
+     Session *sessionMap[MAX_CLIENTS + 1];
+ 
+     LOG_INFO("Event loop started");
++    if (!burbu_reloj::clockReady(BURBU_RELOJ_SYNC_FILE,
++                                 burbu_reloj::secondsSinceBoot(),
++                                 BURBU_RELOJ_MAX_WAIT_S)) {
++        LOG_INFO("RTSP waits for the clock (NTP) before opening the port");
++        while (running_.load(std::memory_order_relaxed) &&
++               !burbu_reloj::clockReady(BURBU_RELOJ_SYNC_FILE,
++                                        burbu_reloj::secondsSinceBoot(),
++                                        BURBU_RELOJ_MAX_WAIT_S))
++            usleep(200000);
++        LOG_INFO("RTSP clock ready: "
++                 << (access(BURBU_RELOJ_SYNC_FILE, F_OK) == 0 ? "synced"
++                                                             : "not synced, opening anyway"));
++    }
++    if (listen(serverFd_, MAX_CLIENTS) < 0) {
++        LOG_ERROR("listen() failed: " << strerror(errno));
++        return;
++    }
+     while (running_.load(std::memory_order_relaxed)) {
+         int nfds = 0;
+ 
+@@ -1776,6 +1790,22 @@
+         LOG_INFO("Backchannel activated via PLAY");
+     }
+ 
++    // BurbuMara: this session's RTP origin, from the wall clock read once
++    // here (BurbuReloj.hpp). RTP-Info, the first SR and the first packet
++    // all carry it, and it is never 0 again after a restart.
++    {
++        int64_t wall = burbu_reloj::wallNowUs();
++        uint32_t arate = 16000;
++        if (!audioStreams_.empty()) {
++            arate = static_cast<uint32_t>(audioStreams_[0].config.sampleRate);
++            if (audioStreams_[0].config.codec == "OPUS") arate = 48000;
++        }
++        s->videoRtpBase = burbu_reloj::rtpBase(wall, 90000);
++        s->audioRtpBase = burbu_reloj::rtpBase(wall, arate);
++        if (!s->hasFrameRtpTs) s->videoRtp.timestamp = s->videoRtpBase;
++        if (!s->hasAudioRtpTs) s->audioRtp.timestamp = s->audioRtpBase;
++    }
++
+     // -- Send RTSP response ---------------------------------------------
+     char hdr[1024];
+     // Single-stream RTP-Info: dual-stream RTP-Info blocks ffmpeg >=7
+@@ -1792,8 +1822,8 @@
+     sendResponse(*s, Status::OK, cseq, hdr, nullptr);
+ 
+     // Send initial RTCP SR immediately after the PLAY response.
+-    // The RTP-Info header above advertises rtptime=0; this SR pairs
+-    // that same RTP timestamp 0 with the current NTP wall-clock time
++    // The RTP-Info header above advertises the session's RTP origin; this
++    // SR pairs that same RTP timestamp with the current NTP wall-clock time
+     // so receivers can compute PTS from the very first RTP packet.
+     //
+     // Burst 3 copies with a 5 ms gap between each.  For TCP interleaved
+@@ -2252,7 +2282,7 @@
+         // Keep a backward step signed once the session runs, so a new time
+         // base behind the anchor reaches followSourceClock as a jump.
+         if (rel_us < 0 && !s.hasFrameRtpTs) rel_us = 0;
+-        uint32_t new_ts = static_cast<uint32_t>(rel_us * 9LL / 100LL);
++        uint32_t new_ts = s.videoRtpBase + static_cast<uint32_t>(rel_us * 9LL / 100LL);
+ 
+         struct timespec mono;
+         clock_gettime(CLOCK_MONOTONIC, &mono);
+@@ -2535,7 +2565,7 @@
+         // Subtract a 1 ms guard band so any frames that were captured
+         // slightly before the anchor frame still produce positive offsets
+         // instead of backward DTS jumps.
+-        if (s.audioRtp.timestamp == 0 && s.startAnchor.tv_sec == 0 && s.startAnchor.tv_usec == 0) {
++        if (!s.hasAudioRtpTs && s.startAnchor.tv_sec == 0 && s.startAnchor.tv_usec == 0) {
+             s.startAnchor = af.time;
+             if (s.startAnchor.tv_usec >= 1000) {
+                 s.startAnchor.tv_usec -= 1000;
+@@ -2546,7 +2576,7 @@
+             dtUs = 1000;
+         }
+         if (dtUs < 0) dtUs = 0;
+-        uint32_t new_ts = static_cast<uint32_t>(
++        uint32_t new_ts = s.audioRtpBase + static_cast<uint32_t>(
+             dtUs * static_cast<int64_t>(sampleRate) / 1000000LL);
+         // Use CLOCK_MONOTONIC for RTCP SR consistency --- audio capture
+         // timestamps (af.time) may not be rebased by the IMP driver to
+diff -ruN a/src/network/rtsp/RtspSession.hpp b/src/network/rtsp/RtspSession.hpp
+--- a/src/network/rtsp/RtspSession.hpp	2026-12-10 20:49:31.593314310 +0100
++++ b/src/network/rtsp/RtspSession.hpp	2026-12-12 19:48:54.835882324 +0100
+@@ -101,6 +101,9 @@
+     uint32_t lastFrameRtpTs = 0;
+     bool     hasFrameRtpTs = false;
+     bool     hasAudioRtpTs = false;
++    // BurbuMara: RTP origin of the session, from the wall clock at PLAY.
++    uint32_t videoRtpBase = 0;
++    uint32_t audioRtpBase = 0;
+     uint64_t ntpAnchor = 0;
+     int64_t  ntpAnchorMonoUs = -1;
+     int64_t  lastVideoTsUs = -1;
