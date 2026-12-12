@@ -120,6 +120,9 @@ check "set: WiFi not settable (2)"       '[ "$(rc WIFI_PASS x)" = 2 ] && [ "$(rc
 check "set: speaker off, live"           '[ "$(rc SPEAKER OFF)" = 0 ] && [ "$(st SPEAKER)" = off ] && grep -q "spk_enabled\":false" "$R/calls"'
 check "set: flip on"                     '[ "$(rc FLIP ON)" = 0 ] && [ "$(st FLIP)" = on ] && [ "$(j "$R/etc/prudynt.user.json" image.hflip)" = true ]'
 check "set: mains 60 Hz"                 '[ "$(rc MAINS_HZ 60)" = 0 ] && [ "$(st MAINS_HZ)" = 60 ]'
+check "set: test versions off by default" '[ "$(st TEST_VERSIONS)" = off ]'
+check "set: test versions on, kept"      '[ "$(rc TEST_VERSIONS on)" = 0 ] && [ "$(st TEST_VERSIONS)" = on ] && grep -q "^TEST_VERSIONS=on$" "$R/etc/burbumara.conf"'
+check "set: test versions, bad refused"  '[ "$(rc TEST_VERSIONS maybe)" = 1 ] && [ "$(st TEST_VERSIONS)" = on ]'
 : >"$R/calls"
 check "set: night forced"                '[ "$(rc DAYNIGHT night)" = 0 ] && [ "$(st DAYNIGHT)" = night ] && grep -q "^daynight night$" "$R/calls"'
 check "set: back to auto"                '[ "$(rc DAYNIGHT auto)" = 0 ] && [ "$(st DAYNIGHT)" = auto ]'

@@ -20,7 +20,7 @@ Built on top of [Thingino](https://github.com/themactep/thingino-firmware). Not 
 MQTT discovery: a *Camera* switch (standby: no video, no infrared, no microphone; it holds after a power cut), day/night,
 infrared LEDs, 180° rotation, mains frequency, main codec, detection stream size, microphone and speaker, a sound level
 sensor, the speaker (play a URL such as a TTS message, a chime, stop) with a *Speaking* sensor while it plays, restart,
-diagnostics, and a *Firmware* update entity.
+diagnostics, and a *Firmware* update entity, with a *Test versions* switch to also be offered the releases marked as a test.
 
 **Updates.** The *Firmware* entity offers each new GitHub release. An update only rewrites the kernel and the system: the
 bootloader and the settings are never touched. Nothing is written until the release's signature, the camera model, the
@@ -52,7 +52,8 @@ Sin relación con Xiaomi.
 descubrimiento MQTT: interruptor *Cámara* (reposo: sin vídeo, sin infrarrojos y sin micrófono; aguanta un corte de luz),
 día/noche, LED infrarrojos, giro de 180°, frecuencia de la red, códec principal, tamaño de la emisión de detección, micrófono y
 altavoz, un sensor de nivel de sonido, el altavoz (reproducir una URL, como un mensaje de voz, un timbre, parar) con un sensor
-*Hablando* mientras suena, reinicio, diagnóstico y una entidad de actualización *Firmware*.
+*Hablando* mientras suena, reinicio, diagnóstico y una entidad de actualización *Firmware*, con un interruptor *Versiones de
+prueba* para que también ofrezca las publicaciones marcadas como de prueba.
 
 **Actualizaciones.** La entidad *Firmware* ofrece cada publicación nueva de GitHub. Una actualización solo regraba el núcleo y
 el sistema: el cargador de arranque y los ajustes no se tocan nunca. No se escribe nada hasta comprobar la firma de la

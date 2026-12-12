@@ -41,7 +41,7 @@ SD_DONE=/etc/burbumara-sd.applied
 REBOOT=/sbin/reboot
 HOSTNAME_CMD=/bin/hostname
 # The settings Home Assistant may change with "set".
-SETTABLE=" STANDBY DAYNIGHT IR_LEDS FLIP MAINS_HZ CODEC_CH0 DETECT_RES MIC MIC_VOL SPEAKER SPK_VOL IPV6 ROOT_PASS "
+SETTABLE=" STANDBY DAYNIGHT IR_LEDS FLIP MAINS_HZ CODEC_CH0 DETECT_RES MIC MIC_VOL SPEAKER SPK_VOL IPV6 ROOT_PASS TEST_VERSIONS "
 CHPASSWD=/usr/sbin/chpasswd
 IPV6_CONF=/proc/sys/net/ipv6/conf
 
@@ -154,6 +154,11 @@ apply_key() {
 		save IPV6 "$o"
 		[ "$now" = 1 ] && ipv6_apply "$o"
 		log "IPv6 $o" ;;
+	TEST_VERSIONS) # on: Home Assistant also offers the releases marked as a
+		# test on GitHub; off (default): only the ones marked as stable.
+		o=$(onoff "$v"); [ -n "$o" ] || { bad "TEST_VERSIONS must be on or off"; return 1; }
+		save TEST_VERSIONS "$o"
+		log "test versions $o" ;;
 	MQTT_HOST | MQTT_USER | MQTT_PASS) save "$k" "$v" ;;
 	MQTT_PORT)
 		echo "$v" | grep -qE '^[0-9]{1,5}$' || { bad "MQTT_PORT must be a number"; return 1; }
@@ -262,6 +267,7 @@ state() {
 	v=$(eff audio.mic_vol); echo "MIC_VOL=${v:-80}"
 	v=$(eff audio.spk_vol); echo "SPK_VOL=${v:-60}"
 	[ "$(val IPV6 "$SAVED" 2>/dev/null)" = on ] && echo IPV6=on || echo IPV6=off
+	[ "$(val TEST_VERSIONS "$SAVED" 2>/dev/null)" = on ] && echo TEST_VERSIONS=on || echo TEST_VERSIONS=off
 }
 
 # 8 to 63 characters (what Home Assistant's box sends), and none of the ones

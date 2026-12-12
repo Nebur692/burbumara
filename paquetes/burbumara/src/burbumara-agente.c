@@ -85,6 +85,14 @@
 #ifndef LATEST_URL
 #define LATEST_URL    "https://api.github.com/repos/" BURBUMARA_REPO "/releases/latest"
 #endif
+/* Every release, newest first, the ones marked as a test included. */
+#ifndef LATEST_TEST_URL
+#define LATEST_TEST_URL "https://api.github.com/repos/" BURBUMARA_REPO "/releases?per_page=1"
+#endif
+/* Where the parts of one version are: the updater is always told which. */
+#ifndef RELEASE_BASE
+#define RELEASE_BASE  "https://github.com/" BURBUMARA_REPO "/releases/download/v"
+#endif
 #ifndef REBOOT_CMD
 #define REBOOT_CMD    "/sbin/reboot"
 #endif
@@ -394,6 +402,7 @@ static const ent_t ENTS[] = {
 	{ E("spk_vol", "Speaker volume", "Volumen del altavoz", "SPK_VOL", "mdi:volume-high", NUMBER),
 	  .min = -30, .max = 120 },
 	{ E("ipv6", "IPv6", "IPv6", "IPV6", "mdi:ip-network-outline", SWITCH) },
+	{ E("test_versions", "Test versions", "Versiones de prueba", "TEST_VERSIONS", "mdi:flask-outline", SWITCH) },
 	/* Write only: Home Assistant never gets it back (no state). */
 	{ E("root_pass", "Root password", "Contraseña de root", "ROOT_PASS", "mdi:form-textbox-password", TEXT),
 	  .min = 8, .max = 63 },
@@ -571,10 +580,13 @@ static int updating;
 
 static void check_latest(void)
 {
-	char out[8192];
+	char out[8192], tv[8] = "";
+	/* The channel the user chose in Home Assistant: test versions too, or
+	 * only the stable ones (GitHub's "latest"). */
+	kv_get(conf_state, "TEST_VERSIONS", tv, sizeof tv);
 	char *argv[] = { "/usr/bin/curl", "-fsSL", "--max-time", "20",
 		"-H", "Accept: application/vnd.github+json",
-		LATEST_URL, NULL };
+		!strcmp(tv, "on") ? LATEST_TEST_URL : LATEST_URL, NULL };
 	if (run(argv, out, sizeof out) != 0) {
 		lg(LOG_INFO, "update check: no answer from GitHub");
 		return;
@@ -647,8 +659,9 @@ static void update_json(buf_t *b)
 	ota_summary(sum, sizeof sum);
 	bprintf(b, "{\"installed_version\":\"%s\",\"latest_version\":\"%s\",\"in_progress\":%s,"
 		"\"release_summary\":\"%s\","
-		"\"release_url\":\"https://github.com/" BURBUMARA_REPO "/releases/latest\"}",
-		C.version, latest[0] ? latest : C.version, updating ? "true" : "false", sum);
+		"\"release_url\":\"https://github.com/" BURBUMARA_REPO "/releases/tag/v%s\"}",
+		C.version, latest[0] ? latest : C.version, updating ? "true" : "false", sum,
+		latest[0] ? latest : C.version);
 }
 
 static void start_update(void)
@@ -663,7 +676,12 @@ static void start_update(void)
 		setsid();
 		int nul = open("/dev/null", O_RDWR);
 		if (nul >= 0) { dup2(nul, 0); dup2(nul, 1); dup2(nul, 2); }
-		execl(OTA_TOOL, OTA_TOOL, "install", (char *)NULL);
+		/* The version Home Assistant shows is the one installed: its own
+		 * release, never whatever GitHub calls "latest" at that moment. */
+		char url[160];
+		snprintf(url, sizeof url, "%s%s", RELEASE_BASE, latest);
+		if (latest[0]) execl(OTA_TOOL, OTA_TOOL, "install", url, (char *)NULL);
+		else execl(OTA_TOOL, OTA_TOOL, "install", (char *)NULL);
 		_exit(127);
 	}
 	if (pid > 0) { updating = 1; lg(LOG_NOTICE, "firmware update started"); }
@@ -1024,6 +1042,12 @@ static void on_set(const char *obj, const char *payload)
 	refresh_conf_state();
 	publish_part("state", state_json, &last_state, 1);
 	publish_part("sensors", sensors_json, &last_sensors, 0);
+	/* Another update channel: what Home Assistant offers changes now. */
+	if (!strcmp(e->key, "TEST_VERSIONS")) {
+		latest[0] = 0;
+		check_latest();
+		publish_update();
+	}
 }
 
 static void on_publish(const unsigned char *p, size_t len)

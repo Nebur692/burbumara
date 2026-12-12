@@ -48,6 +48,7 @@ camera() {
 	printf 'IMAGE_NAME="Test camera (T31N)"\n' >"$R/os-release"
 	echo day >"$R/run/thingino/daynight_mode"
 	printf '{"tag_name": "v0.2.0", "name": "BurbuMara 0.2.0"}' >"$R/latest.json"
+	printf '[{"tag_name": "v0.5.0", "prerelease": true}]' >"$R/latest-test.json"
 	printf '#!/bin/sh\nexec env -i ROOT=%s PATH=%s/bin %s/bin/sh %s/bin/burbumara-conf "$@"\n' \
 		"$R" "$R" "$R" "$R" >"$R/conf-tool"
 	# The updater stand-in fails like the real one: its result line, then exit 1.
@@ -64,6 +65,7 @@ camera() {
 		-DMODE_FILE="\"$R/run/thingino/daynight_mode\"" -DWIFI_IF='"lo"' \
 		-DLATEST_URL="\"file://$R/latest.json\"" -DREBOOT_CMD="\"$R/reboot\"" -DFIRST_CHECK=1 \
 		-DPLAY_FIFO="\"$R/play\"" -DPLAY_CTRL="\"$R/playctl\"" -DCHIME_FILE="\"$R/timbre.wav\"" \
+		-DLATEST_TEST_URL="\"file://$R/latest-test.json\"" -DRELEASE_BASE="\"https://rel.test/v\"" \
 		|| { echo "FAIL  build (gcc -Wall -Wextra -Werror)"; exit 1; }
 }
 agent() { "$R/agente" & AGENT=$!; PIDS="$PIDS $AGENT"; }
@@ -98,7 +100,7 @@ check "online after connecting"         'until_ 10 "[ \"\$(get $T/availability)\
 get $DISC >"$BASE/disc.json"
 check "discovery is valid JSON"         'python3 -c "import json; json.load(open(\"$BASE/disc.json\"))"'
 n=$(python3 -c "import json; print(len(json.load(open('$BASE/disc.json'))['cmps']))" 2>/dev/null)
-check "discovery: 29 entities"           '[ "$n" = 29 ]'
+check "discovery: 30 entities"           '[ "$n" = 30 ]'
 check "discovery: English names"        'grep -q "\"Camera\"" "$BASE/disc.json" && grep -q "\"Day/night\"" "$BASE/disc.json"'
 check "discovery: model and version"    'grep -q "Test camera (T31N)" "$BASE/disc.json" && grep -q "\"sw\":\"0.1.0\"" "$BASE/disc.json"'
 # The root password box is the only "pass" allowed: write only, never a value.
@@ -185,7 +187,7 @@ check "camera ON: and back on"          'until_ 10 "[ \"\$(field $T/state camera
 check "update: latest 0.2.0"            'until_ 10 "[ \"\$(field $T/update latest_version)\" = 0.2.0 ]" && [ "$(field $T/update installed_version)" = 0.1.0 ]'
 check "update: no result yet, no summary" '[ -z "$(field $T/update release_summary)" ]'
 put $T/cmd/update install
-check "update: installer started"       'until_ 5 "grep -q \"^ota install$\" \"$R/calls\""'
+check "update: installer told the version" 'until_ 5 "grep -q \"^ota install https://rel.test/v0.2.0$\" \"$R/calls\""'
 check "update: in progress shown"       '[ "$(field $T/update in_progress)" = True ]'
 put $T/cmd/restart PRESS; put $T/set/mic_vol 33
 check "update: restart and settings ignored meanwhile" 'until_ 10 "[ \"\$(field $T/update in_progress)\" = False ]" && ! grep -q "^reboot$" "$R/calls" && [ "$(field $T/state mic_vol)" = 55 ]'
@@ -197,6 +199,13 @@ check "check button: new latest at once" 'until_ 10 "[ \"\$(field $T/update late
 printf '{"tag_name": "v0.4.0", "name": "BurbuMara 0.4.0"}' >"$R/latest.json"
 put $T/cmd/check PRESS; sleep 2
 check "check button: once a minute"     '[ "$(field $T/update latest_version)" = 0.3.0 ]'
+# Test versions: the user picks the channel; the switch re-checks at once.
+check "test versions: OFF by default"    '[ "$(field $T/state test_versions)" = OFF ]'
+put $T/set/test_versions ON
+check "test versions ON: kept"           'until_ 10 "[ \"\$(field $T/state test_versions)\" = ON ]" && grep -q "^TEST_VERSIONS=on$" "$R/etc/burbumara.conf"'
+check "test versions ON: offers 0.5.0"   'until_ 10 "[ \"\$(field $T/update latest_version)\" = 0.5.0 ]" && field $T/update release_url | grep -q "/releases/tag/v0.5.0$"'
+put $T/set/test_versions OFF
+check "test versions OFF: stable again"  'until_ 10 "[ \"\$(field $T/update latest_version)\" = 0.4.0 ]"'
 put $T/cmd/restart PRESS
 check "restart: reboot asked"           'until_ 5 "grep -q \"^reboot$\" \"$R/calls\""'
 
