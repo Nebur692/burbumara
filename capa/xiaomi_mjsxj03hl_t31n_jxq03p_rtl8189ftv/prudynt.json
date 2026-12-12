@@ -30,7 +30,7 @@
     "gop": 15,
     "mode": "CAPPED_QUALITY",
     "bitrate": 1600,
-    "max_bitrate": 2400,
+    "max_bitrate": 3500,
     "audio_enabled": true,
     "rtsp_endpoint": "ch0"
   },
