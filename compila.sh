@@ -36,11 +36,19 @@ cp -r "$REPO/paquetes/burbumara" "$TH/package/burbumara"
 echo 'source "$BR2_EXTERNAL_THINGINO_PATH/package/burbumara/Config.in"' >>"$TH/Config.in"
 
 # Our patches to Thingino's packages (applied by Buildroot after Thingino's own,
-# in name order: ours are numbered from 0100).
+# in name order: ours are numbered from 0100). Buildroot never patches a
+# package whose source lives in the tree (SITE_METHOD = local): those are
+# patched here, in place, with paths relative to the package directory.
 for d in "$REPO"/parches/*/; do
 	pkg=$(basename "$d")
 	[ -d "$TH/package/$pkg" ] || { echo "parches/$pkg: no such Thingino package" >&2; exit 1; }
-	cp "$d"*.patch "$TH/package/$pkg/"
+	if grep -q '_SITE_METHOD = local' "$TH/package/$pkg/$pkg.mk"; then
+		for p in "$d"*.patch; do
+			patch -s -p1 --forward -d "$TH/package/$pkg" <"$p" || { echo "$p: does not apply" >&2; exit 1; }
+		done
+	else
+		cp "$d"*.patch "$TH/package/$pkg/"
+	fi
 done
 
 # 20 MHz channel width (crowded 2.4 GHz band). The country is a per-camera
