@@ -1,0 +1,29 @@
+BurbuMara: sensor values on HiSilicon cameras.
+
+prudynt reads the sensor's size and frame rate from /proc/jz/sensor, which
+only Ingenic's kernel modules provide. On the HiSilicon cameras the IMP
+library (burbumara-imp) publishes the same keys under
+/run/burbumara/sensor when the sensor is added; use them when /proc/jz has
+none. Ingenic cameras are unchanged: the new path is only tried last.
+
+diff -ruN a/src/config/JzSensorPath.hpp b/src/config/JzSensorPath.hpp
+--- a/src/config/JzSensorPath.hpp	2026-12-12 23:55:10.881375053 +0100
++++ b/src/config/JzSensorPath.hpp	2026-12-12 23:55:16.186314220 +0100
+@@ -4,6 +4,8 @@
+ // /proc/jz/sensor/sensor0/<key>, while this prudynt reads the older flat
+ // /proc/jz/sensor/<key>. Use the flat path when it exists, else sensor0's;
+ // T31 publishes no max_fps there, so its "fps" (the mode's rate) stands in.
++// On HiSilicon cameras there is no /proc/jz at all: the IMP library there
++// (burbumara-imp) publishes the same keys under /run/burbumara/sensor.
+ #include <string>
+ #include <unistd.h>
+ 
+@@ -21,5 +23,8 @@
+     if (access(alt.c_str(), F_OK) == 0)
+       return alt;
+   }
++  alt = "/run/burbumara/sensor/" + key;
++  if (access(alt.c_str(), F_OK) == 0)
++    return alt;
+   return p;
+ }

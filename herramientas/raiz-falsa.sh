@@ -77,8 +77,10 @@ mkroot() {
 		-e "s|^CHPASSWD=/usr/sbin/chpasswd$|CHPASSWD=$R/bin/chpasswd-stand-in|" \
 		-e "s|^IPV6_CONF=/proc/sys/net/ipv6/conf$|IPV6_CONF=$R/proc/ipv6|" \
 		-e "s|killall odhcp6c|$R/bin/killall-stand-in odhcp6c|" \
+		-e "s|^PLATFORM_FILE=/usr/share/burbumara/plataforma$|PLATFORM_FILE=$R/plataforma|" \
+		-e "s|^ZONES=/usr/share/burbumara/zonas$|ZONES=$R/zonas|" \
 		"$FILES/burbumara-conf" >"$R/bin/burbumara-conf"
-	if grep -n -E '=/(usr/)?(sbin|bin|proc|mnt|dev)/|killall odhcp6c' "$R/bin/burbumara-conf"; then
+	if grep -n -E '=/(usr/)?(sbin|bin|proc|mnt|dev|share)/|killall odhcp6c' "$R/bin/burbumara-conf"; then
 		echo "STOP: a real system path is left in burbumara-conf under test"; exit 3
 	fi
 	sed -e "1s|^#!/bin/sh|#!$R/bin/sh|" \
@@ -89,6 +91,30 @@ mkroot() {
 
 	echo '{}' >"$R/etc/thingino.json"
 	echo "/dev/mmcblk0p1 $R/sd vfat rw 0 0" >"$R/proc/mounts"
+	[ "${2:-thingino}" = openipc ] && openipc_root "$R"
+}
+# The same root as an OpenIPC (HiSilicon) camera: the platform file, its
+# daynightd settings, and stand-ins for what the scripts drive there.
+openipc_root() {
+	R=$1
+	echo openipc >"$R/plataforma"
+	mkdir -p "$R/etc/burbumara"
+	echo '{"daynight":{"controls":{"color":true,"ircut":true,"ir850":true}}}' >"$R/etc/burbumara/daynight.json"
+	rm -f "$R/bin/fw_setenv"
+	for c in bin/burbumara-daynight etc/init.d/S95prudynt etc/init.d/S96burbumara-placa etc/init.d/S31hostname; do
+		printf '#!/bin/sh\necho "%s $*" >>"$ROOT/calls"\n' "${c##*/}" >"$R/$c"; chmod +x "$R/$c"
+	done
+	# fw_setenv: the bootloader's environment, kept in $ROOT/env as name=value
+	cat >"$R/bin/fw_setenv" <<-'EOF'
+	#!/bin/sh
+	echo "fw_setenv $1" >>"$ROOT/calls"
+	touch "$ROOT/env"; grep -v "^$1=" "$ROOT/env" >"$ROOT/env.tmp"; echo "$1=$2" >>"$ROOT/env.tmp"; mv "$ROOT/env.tmp" "$ROOT/env"
+	EOF
+	chmod +x "$R/bin/fw_setenv"
+	# What the package builds from the zone database, for three zones (the
+	# rules are tzdata's: the last line of each zone file)
+	printf '%s\n' 'Europe/Madrid CET-1CEST,M3.5.0,M10.5.0/3' 'America/New_York EST5EDT,M3.2.0,M11.1.0' 'Etc/UTC UTC0' >"$R/zonas"
+	echo 'server pool.ntp.org iburst' >"$R/etc/ntp.conf"
 }
 run() { # run <root> <cmd...>: busybox ash, only the root's bin on PATH
 	R=$1; shift

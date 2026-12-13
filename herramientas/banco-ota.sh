@@ -47,14 +47,17 @@ release() {
 	openssl dgst -sha256 -sign "$4" -out "$d/$3.manifest.sig" "$d/$3.manifest"
 }
 
-camera() {
-	mkroot "$1"; R=$BASE/$1
+camera() { # camera <name> [openipc]
+	mkroot "$1" "${2:-thingino}"; R=$BASE/$1
 	mkdir -p "$R/dev" "$R/proc" "$R/usr/share/burbumara" "$R/tmp" "$R/run/burbumara"
 	printf 'mtd0: 00050000 00010000 "boot"\nmtd3: 00190000 00010000 "kernel"\nmtd4: 00700000 00010000 "rootfs"\nmtd5: 00700000 00010000 "data"\n' >"$R/proc/mtd"
 	for m in mtd0 mtd3 mtd4 mtd5; do printf 'OLD %s\n' $m >"$R/dev/$m"; done
 	# Like the camera's 3.10 kernel: no MemAvailable (measured 11-12-2026).
 	printf 'MemTotal:          33724 kB\nMemFree:           14880 kB\nBuffers:            1000 kB\nCached:             2796 kB\n' >"$R/proc/meminfo"
-	printf 'IMAGE_ID=%s\n' "$MODEL" >"$R/etc/os-release"
+	# OpenIPC: no IMAGE_ID in os-release; the model is a file of the package
+	if [ "${2:-}" = openipc ]; then printf 'NAME=Buildroot\n' >"$R/etc/os-release"; echo "$MODEL" >"$R/usr/share/burbumara/modelo"
+	else printf 'IMAGE_ID=%s\n' "$MODEL" >"$R/etc/os-release"; fi
+	[ "${2:-}" = openipc ] && echo openipc >"$R/usr/share/burbumara/plataforma"
 	echo 0.1.0 >"$R/usr/share/burbumara/version"
 	cp "$BASE/firma" "$R/bin/burbumara-firma"; cp "$BB" "$R/bin/busybox.copy"
 	ln -sf "$(command -v curl)" "$R/bin/curl"
@@ -74,8 +77,12 @@ camera() {
 	printf '#!/bin/sh\necho reboot >>"$ROOT/calls"\n' >"$R/bin/reboot"
 	# The services of a real image: the ones the updater stops and others that
 	# must never be stopped (on the camera, stopping all of them lost the WiFi).
-	for s in S01syslogd S30dropbear S31prudynt S33burbumara-vigia S36wireless S37cfg-autorestore \
-		S38wpa_supplicant S40network S50mdnsd S52netwatch S92burbumara-agente S98recorder; do
+	if [ "${2:-}" = openipc ]; then
+		SERVICES="S01syslogd S38mdev S40network S49ntpd S50dropbear S60crond S70vendor S92burbumara-agente S95prudynt S96burbumara-placa S97burbumara-vigia"
+	else
+		SERVICES="S01syslogd S30dropbear S31prudynt S33burbumara-vigia S36wireless S37cfg-autorestore S38wpa_supplicant S40network S50mdnsd S52netwatch S92burbumara-agente S98recorder"
+	fi
+	for s in $SERVICES; do
 		printf '#!/bin/sh\necho "%s $1" >>"$ROOT/calls"\n' "$s" >"$R/etc/init.d/$s"
 	done
 	rm -f "$R/etc/init.d/S10daynightd"
@@ -92,13 +99,14 @@ camera() {
 		-e "s|^MEMINFO=/proc/meminfo$|MEMINFO=$R/proc/meminfo|" -e "s|^INITD=/etc/init.d$|INITD=$R/etc/init.d|" \
 		-e "s|^BUSYBOX=/bin/busybox$|BUSYBOX=$R/bin/busybox.copy|" \
 		-e "s|^FIRMA=/usr/sbin/burbumara-firma$|FIRMA=$R/bin/burbumara-firma|" \
+		-e "s|^PLATFORM_FILE=/usr/share/|PLATFORM_FILE=$R/usr/share/|" -e "s|^MODEL_FILE=/usr/share/|MODEL_FILE=$R/usr/share/|" \
 		-e "s|/proc/sys/vm/drop_caches|$R/drop_caches|" -e "s|/proc/jz/reset/reset|$R/jz_reset|" \
 		"$FILES/burbumara-ota" >"$R/bin/burbumara-ota"
 	chmod +x "$R/bin/burbumara-ota"
 	# Every system path must have been moved into the root.
-	if grep -E '^(W|LOCK|LAST|REPO_FILE|VERSION_FILE|OS_RELEASE|PROC_MTD|DEV|MEMINFO|INITD|BUSYBOX|FIRMA)=/' "$R/bin/burbumara-ota" |
+	if grep -E '^(W|LOCK|LAST|REPO_FILE|VERSION_FILE|OS_RELEASE|PROC_MTD|DEV|MEMINFO|INITD|BUSYBOX|FIRMA|PLATFORM_FILE|MODEL_FILE)=/' "$R/bin/burbumara-ota" |
 		grep -qv "^[A-Z_]*=$R/" || grep -qE '"?/proc/(sys|jz)' "$R/bin/burbumara-ota" ||
-		[ "$(grep -cE "^(W|LOCK|LAST|REPO_FILE|VERSION_FILE|OS_RELEASE|PROC_MTD|DEV|MEMINFO|INITD|BUSYBOX|FIRMA)=$R/" "$R/bin/burbumara-ota")" != 12 ]; then
+		[ "$(grep -cE "^(W|LOCK|LAST|REPO_FILE|VERSION_FILE|OS_RELEASE|PROC_MTD|DEV|MEMINFO|INITD|BUSYBOX|FIRMA|PLATFORM_FILE|MODEL_FILE)=$R/" "$R/bin/burbumara-ota")" != 14 ]; then
 		echo "STOP: a real system path is left in the updater under test"; exit 3
 	fi
 }
@@ -216,6 +224,22 @@ check "no server: 001"                   '[ $rc = 1 ] && code 001 && untouched &
 REL=$BASE/rel-good; cp "$REL/$MODEL.manifest" "$BASE/m2"; echo "VERSION=9.9.9" >>"$BASE/m2"
 "$BASE/firma" "$BASE/m2" "$REL/$MODEL.manifest.sig" 2>/dev/null; rc=$?
 check "checker: changed manifest = 1"    '[ $rc = 1 ]'
+
+# 13. On OpenIPC: the model from the package's file (its os-release has no
+# IMAGE_ID), and OpenIPC's services: the watchdog, cron, the board and the
+# video stopped; the network, ntpd, dropbear and the vendor's modules never.
+camera oigood openipc; REL=$BASE/rel-oigood; release "$REL" 0.2.0 $MODEL "$BASE/key"
+ota "$REL"
+check "oi good: restart asked"           'until_ 10 "grep -q ^reboot\$ \"$R/calls\""'
+check "oi good: both parts written"      'same "$R/dev/mtd3" "$REL/$MODEL.kernel" && same "$R/dev/mtd4" "$REL/$MODEL.rootfs"'
+check "oi good: its services, in order"  '[ "$(grep " stop$" "$R/calls" | tr "\n" " ")" = "S97burbumara-vigia stop S60crond stop S96burbumara-placa stop S95prudynt stop " ]'
+camera oiram openipc; REL=$BASE/rel-oiram; release "$REL" 0.2.0 $MODEL "$BASE/key"
+printf 'MemTotal:          59000 kB\nMemFree:            3000 kB\n' >"$R/proc/meminfo"
+ota "$REL"; rc=$?
+check "oi low RAM: started in reverse"   '[ $rc = 1 ] && untouched && [ "$(grep " start$" "$R/calls" | tr "\n" " ")" = "S95prudynt start S96burbumara-placa start S60crond start S97burbumara-vigia start " ]'
+camera oinomodel openipc; rm "$R/usr/share/burbumara/modelo"; REL=$BASE/rel-oinomodel; release "$REL" 0.2.0 $MODEL "$BASE/key"
+ota "$REL"; rc=$?
+check "oi no model file: refused"      '[ $rc = 1 ] && grep -q "cannot tell this camera.s model" "$R/out" && untouched && [ ! -s "$R/calls" ]'
 
 echo "---"; [ $fails = 0 ] && echo "ALL OK" || echo "$fails FAILED"
 [ $fails = 0 ]

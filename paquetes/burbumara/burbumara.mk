@@ -4,14 +4,23 @@
 #
 ################################################################################
 
-BURBUMARA_VERSION = 0.1.11
+BURBUMARA_VERSION = 0.1.12
 BURBUMARA_SITE_METHOD = local
-BURBUMARA_SITE = $(BR2_EXTERNAL_THINGINO_PATH)/package/burbumara
 BURBUMARA_LICENSE = GPL-2.0
 # Where the firmware looks for its updates.
 BURBUMARA_REPO = Nebur692/burbumara
 
+# Two bases: Thingino for the Ingenic cameras, OpenIPC for the HiSilicon ones.
+# compila.sh copies this package into the base's own package tree.
+ifneq ($(BR2_EXTERNAL_THINGINO_PATH),)
+BURBUMARA_PLATFORM = thingino
+BURBUMARA_SITE = $(BR2_EXTERNAL_THINGINO_PATH)/package/burbumara
 BURBUMARA_DEPENDENCIES = mbedtls
+else
+BURBUMARA_PLATFORM = openipc
+BURBUMARA_SITE = $(BR2_EXTERNAL_GENERAL_PATH)/package/burbumara
+BURBUMARA_DEPENDENCIES = mbedtls-openipc
+endif
 
 # The Home Assistant agent: one C file, no library beyond the C library.
 # The update signature checker: the release public key built in, mbedtls.
@@ -32,20 +41,69 @@ define BURBUMARA_LINUX_CONFIG_FIXUPS
 	$(call KCONFIG_ENABLE_OPT,CONFIG_ZRAM)
 endef
 
-define BURBUMARA_INSTALL_TARGET_CMDS
+# What every BurbuMara camera has, whatever its base.
+define BURBUMARA_INSTALL_COMMON
+	$(INSTALL) -D -m 0755 $(@D)/burbumara-agente $(TARGET_DIR)/usr/sbin/burbumara-agente
+	$(INSTALL) -D -m 0755 $(@D)/burbumara-firma $(TARGET_DIR)/usr/sbin/burbumara-firma
+	$(INSTALL) -D -m 0644 $(@D)/files/timbre.wav $(TARGET_DIR)/usr/share/burbumara/timbre.wav
+	echo "$(BURBUMARA_VERSION)" >$(TARGET_DIR)/usr/share/burbumara/version
+	echo "$(BURBUMARA_REPO)" >$(TARGET_DIR)/usr/share/burbumara/repo
+	echo "$(BURBUMARA_PLATFORM)" >$(TARGET_DIR)/usr/share/burbumara/plataforma
+endef
+
+# The settings, the watchdog and the updates are the same scripts on both
+# bases; they read /usr/share/burbumara/plataforma for what differs.
+ifeq ($(BURBUMARA_PLATFORM),thingino)
+define BURBUMARA_INSTALL_PLATFORM
 	$(INSTALL) -D -m 0755 $(@D)/files/S10burbumara $(TARGET_DIR)/etc/init.d/S10burbumara
 	$(INSTALL) -D -m 0755 $(@D)/files/burbumara-conf $(TARGET_DIR)/usr/sbin/burbumara-conf
 	$(INSTALL) -D -m 0755 $(@D)/files/S33burbumara-vigia $(TARGET_DIR)/etc/init.d/S33burbumara-vigia
 	$(INSTALL) -D -m 0755 $(@D)/files/burbumara-vigia $(TARGET_DIR)/usr/sbin/burbumara-vigia
 	$(INSTALL) -D -m 0755 $(@D)/files/S89burbumara-sd $(TARGET_DIR)/etc/init.d/S89burbumara-sd
 	$(INSTALL) -D -m 0755 $(@D)/files/S92burbumara-agente $(TARGET_DIR)/etc/init.d/S92burbumara-agente
-	$(INSTALL) -D -m 0755 $(@D)/burbumara-agente $(TARGET_DIR)/usr/sbin/burbumara-agente
-	$(INSTALL) -D -m 0755 $(@D)/burbumara-firma $(TARGET_DIR)/usr/sbin/burbumara-firma
 	$(INSTALL) -D -m 0755 $(@D)/files/burbumara-ota $(TARGET_DIR)/usr/sbin/burbumara-ota
 	$(INSTALL) -D -m 0644 $(@D)/files/burbumara.conf.example $(TARGET_DIR)/usr/share/burbumara/burbumara.conf.example
-	$(INSTALL) -D -m 0644 $(@D)/files/timbre.wav $(TARGET_DIR)/usr/share/burbumara/timbre.wav
-	echo "$(BURBUMARA_VERSION)" >$(TARGET_DIR)/usr/share/burbumara/version
-	echo "$(BURBUMARA_REPO)" >$(TARGET_DIR)/usr/share/burbumara/repo
+endef
+else
+# OpenIPC starts in another order: the SD card is mounted by mdev (S38) and
+# the WiFi comes up at S40, so the card's settings go at S39; the streamer
+# starts at S95, after the vendor's modules (S70), so the watchdog goes after
+# it, at S97. OpenIPC's busybox has no "echo -c".
+# The camera's model (for updates) is written by compila-openipc.sh.
+# OpenIPC keeps the time zone as a POSIX rule in /etc/TZ and has no zone
+# names: the names of the build machine's zone database, with their rules.
+BURBUMARA_ZONEINFO = /usr/share/zoneinfo
+define BURBUMARA_ZONES
+	[ -f $(BURBUMARA_ZONEINFO)/Europe/Madrid ] || { echo "burbumara: no zone database in $(BURBUMARA_ZONEINFO)"; exit 1; }
+	cd $(BURBUMARA_ZONEINFO) && find Africa America Antarctica Asia Atlantic Australia Europe Indian Pacific Etc \
+		-type f 2>/dev/null | LC_ALL=C sort | while read -r z; do \
+		r=$$(tail -n 1 "$$z"); \
+		case "$$r" in "" | *" "*) ;; *) echo "$$z $$r" ;; esac; \
+	done >$(@D)/zonas
+	grep -q '^Europe/Madrid CET-1CEST,M3.5.0,M10.5.0/3$$' $(@D)/zonas || { echo "burbumara: zone table is wrong"; exit 1; }
+endef
+define BURBUMARA_INSTALL_PLATFORM
+	sed 's/echo -c [0-9]* /echo /' $(@D)/files/S10burbumara >$(@D)/S39burbumara
+	$(INSTALL) -D -m 0755 $(@D)/S39burbumara $(TARGET_DIR)/etc/init.d/S39burbumara
+	$(INSTALL) -D -m 0755 $(@D)/files/burbumara-conf $(TARGET_DIR)/usr/sbin/burbumara-conf
+	sed 's/echo -c [0-9]* /echo /' $(@D)/files/S33burbumara-vigia >$(@D)/S97burbumara-vigia
+	$(INSTALL) -D -m 0755 $(@D)/S97burbumara-vigia $(TARGET_DIR)/etc/init.d/S97burbumara-vigia
+	$(INSTALL) -D -m 0755 $(@D)/files/burbumara-vigia $(TARGET_DIR)/usr/sbin/burbumara-vigia
+	sed 's/echo -c [0-9]* /echo /' $(@D)/files/S89burbumara-sd >$(@D)/S89burbumara-sd
+	$(INSTALL) -D -m 0755 $(@D)/S89burbumara-sd $(TARGET_DIR)/etc/init.d/S89burbumara-sd
+	sed 's/echo -c [0-9]* /echo /' $(@D)/files/S92burbumara-agente >$(@D)/S92burbumara-agente
+	$(INSTALL) -D -m 0755 $(@D)/S92burbumara-agente $(TARGET_DIR)/etc/init.d/S92burbumara-agente
+	$(INSTALL) -D -m 0755 $(@D)/files/burbumara-ota $(TARGET_DIR)/usr/sbin/burbumara-ota
+	$(INSTALL) -D -m 0644 $(@D)/files/burbumara.conf.example $(TARGET_DIR)/usr/share/burbumara/burbumara.conf.example
+	$(INSTALL) -D -m 0644 $(@D)/files/modelo $(TARGET_DIR)/usr/share/burbumara/modelo
+	$(BURBUMARA_ZONES)
+	$(INSTALL) -D -m 0644 $(@D)/zonas $(TARGET_DIR)/usr/share/burbumara/zonas
+endef
+endif
+
+define BURBUMARA_INSTALL_TARGET_CMDS
+	$(BURBUMARA_INSTALL_COMMON)
+	$(BURBUMARA_INSTALL_PLATFORM)
 endef
 
 # Standby (the "Camera" switch) must hold after a power cut: the streamer and
@@ -90,7 +148,7 @@ define BURBUMARA_REMOVE_UNUSED
 	grep -q 'S98recorder ] || return 0' $$f || \
 		sed -i '/^resume_recorder() {$$/a\	[ -x /etc/init.d/S98recorder ] || return 0' $$f
 endef
-ifeq ($(BR2_PACKAGE_BURBUMARA),y)
+ifeq ($(BR2_PACKAGE_BURBUMARA)$(BURBUMARA_PLATFORM),ythingino)
 TARGET_FINALIZE_HOOKS += BURBUMARA_REMOVE_ONVIF BURBUMARA_REMOVE_UNUSED BURBUMARA_STANDBY_GUARD
 endif
 

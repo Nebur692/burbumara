@@ -207,5 +207,39 @@ printf 'HOSTNAME=cam-again\n' >"$R/sd/burbumara.conf"; run "$R" S10burbumara sta
 echo other >"$R/etc/hostname"
 printf 'HOSTNAME=cam-again\n' >"$R/sd/burbumara.conf"; run "$R" S10burbumara start
 check "same file again: applied again"   '[ "$(cat "$R/etc/hostname")" = cam-again ]'
+
+# 15. The same script on an OpenIPC (HiSilicon) camera: the WiFi and its MAC
+# in the bootloader's environment, the clock in /etc/TZ and /etc/ntp.conf,
+# day/night through burbumara-daynight, and OpenIPC's init scripts.
+mkroot oi openipc; R=$BASE/oi
+printf 'WIFI_SSID=Mi red\r\nWIFI_PASS=una clave=con #igual\r\nWIFI_MAC=E4:AA:EC:12:34:56\r\nCOUNTRY=es\r\nHOSTNAME=cam-rack\r\nTZ=Europe/Madrid\r\nNTP=a.example,b.example\r\nIR_LEDS=off\r\nRTSP_PASS=secreto123\r\n' >"$R/sd/burbumara.conf"
+run "$R" S10burbumara start
+check "oi: wifi name in the environment" 'grep -qx "wlanssid=Mi red" "$R/env"'
+check "oi: wifi pass in the environment" 'grep -qx "wlanpass=una clave=con #igual" "$R/env"'
+check "oi: wifi pass never in calls/log" '! grep -q "una clave" "$R/calls" "$R/out" "$R/etc/burbumara.conf"'
+check "oi: factory MAC in the environment" 'grep -qx "wlanmac=e4:aa:ec:12:34:56" "$R/env" && [ -z "$(j "$R/etc/thingino.json" wlan.mac)" ]'
+check "oi: country in modprobe.d"        '[ "$(cat "$R/etc/modprobe.d/burbumara-wifi.conf")" = "options 8189fs rtw_country_code=ES" ]'
+check "oi: hostname, OpenIPC's script"   '[ "$(cat "$R/etc/hostname")" = cam-rack ] && grep -q "^S31hostname start$" "$R/calls"'
+check "oi: time zone as a POSIX rule"    '[ "$(cat "$R/etc/TZ")" = CET-1CEST,M3.5.0,M10.5.0/3 ] && [ "$(cat "$R/etc/timezone")" = Europe/Madrid ] && ! grep -q timectl "$R/calls"'
+check "oi: two NTP servers, nothing else" '[ "$(cat "$R/etc/ntp.conf" | tr "\n" " ")" = "server a.example iburst server b.example iburst " ]'
+check "oi: IR off in daynightd settings" '[ "$(j "$R/etc/burbumara/daynight.json" daynight.controls.ir850)" = false ] && [ "$(j "$R/etc/burbumara/daynight.json" daynight.controls.color)" = true ]'
+check "oi: rtsp pass in prudynt's layer" '[ "$(j "$R/etc/prudynt.user.json" rtsp.password)" = secreto123 ]'
+printf 'WIFI_SSID=otra\nWIFI_PASS=corta\nTZ=Mars/Base\n' >"$R/sd/burbumara.conf"; run "$R" S10burbumara start
+check "oi: short WPA password refused"   'grep -q "E-wifi" "$R/out" && grep -qx "wlanssid=Mi red" "$R/env" && grep -qx "wlanpass=una clave=con #igual" "$R/env"'
+check "oi: unknown zone refused, kept"   'grep -q "E-ajuste: TZ Mars/Base is not a known time zone" "$R/out" && [ "$(cat "$R/etc/TZ")" = CET-1CEST,M3.5.0,M10.5.0/3 ]'
+printf 'TZ=America/New_York\n' >"$R/sd/burbumara.conf"; run "$R" S10burbumara start
+check "oi: zone changed"                 '[ "$(cat "$R/etc/TZ")" = EST5EDT,M3.2.0,M11.1.0 ] && [ "$(cat "$R/etc/timezone")" = America/New_York ]'
+# Home Assistant on OpenIPC
+: >"$R/calls"
+check "oi: state reads daynightd's file" '[ "$(st IR_LEDS)" = off ] && [ "$(st DAYNIGHT)" = auto ]'
+check "oi: night forced"                 '[ "$(rc DAYNIGHT night)" = 0 ] && [ "$(st DAYNIGHT)" = night ] && grep -q "^burbumara-daynight night$" "$R/calls" && ! grep -q "^daynight" "$R/calls"'
+echo night >"$R/mode"; sed -i "s|MODE_FILE=.*|MODE_FILE=$R/mode|" "$R/bin/burbumara-conf"; : >"$R/calls"
+check "oi: IR on at night: LEDs on"      '[ "$(rc IR_LEDS on)" = 0 ] && grep -q "^burbumara-daynight ir on$" "$R/calls" && ! grep -q "^light" "$R/calls"'
+: >"$R/calls"
+check "oi: codec restarts S95prudynt"    '[ "$(rc CODEC_CH0 h264)" = 0 ] && grep -q "^S95prudynt restart$" "$R/calls"'
+: >"$R/calls"
+check "oi: standby stops video and board" '[ "$(rc STANDBY ON)" = 0 ] && grep -q "^S95prudynt stop$" "$R/calls" && grep -q "^S96burbumara-placa stop$" "$R/calls" && grep -q "^burbumara-daynight ir off$" "$R/calls"'
+: >"$R/calls"
+check "oi: standby off starts both"      '[ "$(rc STANDBY OFF)" = 0 ] && grep -q "^S96burbumara-placa start$" "$R/calls" && grep -q "^S95prudynt start$" "$R/calls" && ! grep -q "S31prudynt\|S10daynightd" "$R/calls"'
 echo "---"; [ $fails = 0 ] && echo "ALL OK" || echo "$fails FAILED"
 [ $fails = 0 ]

@@ -1,0 +1,14 @@
+config BR2_PACKAGE_BURBUMARA_IMP
+	bool "burbumara-imp"
+	depends on BR2_arm
+	depends on BR2_TOOLCHAIN_USES_MUSL
+	help
+	  libimp.so for HiSilicon cameras: the Ingenic IMP interface that
+	  prudynt speaks, carried out on the HiSilicon MPI (v4: Hi3516EV200,
+	  Hi3516EV300, Hi3518EV300) through the HAL of Divinus.
+	  Also libmuslshim (the uClibc symbols the HiSilicon libraries need)
+	  and the empty libalog, libsysutils and libaudioProcess
+	  that prudynt links on Ingenic cameras.
+
+	  The camera's sensor is described by an OpenIPC sensor ini, given
+	  in BURBUMARA_SENSOR_INI or at /etc/burbumara/sensor.ini.

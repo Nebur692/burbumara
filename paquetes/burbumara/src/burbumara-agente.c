@@ -76,6 +76,9 @@
 #ifndef RUN_DIR
 #define RUN_DIR       "/run/burbumara"
 #endif
+#ifndef SD_BLOCK
+#define SD_BLOCK      "/sys/block/mmcblk0"
+#endif
 #ifndef MODE_FILE
 #define MODE_FILE     "/run/thingino/daynight_mode"
 #endif
@@ -374,6 +377,7 @@ typedef struct {
 	const char *obj, *en, *es, *key, *icon;
 	enum kind kind;
 	int invert;                    /* switch: shown ON when the setting is off */
+	int optional;                  /* only if "state" prints it: a part not every camera has */
 	const char *values[4];         /* select: what burbumara-conf takes   */
 	const char *lab_en[4], *lab_es[4];
 	int min, max;                  /* number; text: length */
@@ -386,6 +390,10 @@ static const ent_t ENTS[] = {
 	  .values = { "auto", "day", "night" }, .lab_en = { "Auto", "Day", "Night" },
 	  .lab_es = { "Automático", "Día", "Noche" } },
 	{ E("ir_leds", "Infrared LEDs", "LED infrarrojos", "IR_LEDS", "mdi:led-on", SWITCH) },
+	/* Only on a camera that has the part: "state" prints them there alone. */
+	{ E("ir_level", "Infrared brightness", "Intensidad del infrarrojo", "IR_LEVEL", "mdi:brightness-6", NUMBER),
+	  .min = 1, .max = 100, .optional = 1 },
+	{ E("status_led", "Status LED", "LED de estado", "STATUS_LED", "mdi:led-variant-on", SWITCH), .optional = 1 },
 	{ E("flip", "Rotate 180°", "Girar 180°", "FLIP", "mdi:rotate-3d-variant", SWITCH) },
 	{ E("mains", "Mains frequency", "Frecuencia de la red", "MAINS_HZ", "mdi:sine-wave", SELECT),
 	  .values = { "50", "60", "off" }, .lab_en = { "50 Hz", "60 Hz", "Off" },
@@ -568,6 +576,11 @@ static void sensors_json(buf_t *b)
 	else if (read_file(MODE_FILE, t, sizeof t) > 0 && !strncmp(t, "night", 5)) mode = nm("Night", "Noche");
 	else mode = nm("Day", "Día");
 	bprintf(b, ",\"mode\":\"%s\"", mode);
+
+	/* The microSD card: the kernel's block device, there while a card is in
+	 * (any camera; the slot's own detect pin is the driver's business). */
+	struct stat sd;
+	bprintf(b, ",\"sd_card\":\"%s\"", stat(SD_BLOCK, &sd) == 0 ? "ON" : "OFF");
 
 	bput(b, "}", 1);
 }
@@ -822,6 +835,8 @@ static void publish_discovery(void)
 	for (size_t i = 0; i < NENTS; i++) {
 		const ent_t *e = &ENTS[i];
 		static const char *plat[] = { "switch", "select", "number", "text" };
+		char v[64];
+		if (e->optional && !kv_get(conf_state, e->key, v, sizeof v)) continue;
 		bprintf(&b, "%s\"%s\":{\"p\":\"%s\",\"name\":\"%s\",\"uniq_id\":\"%s_%s\",\"ic\":\"%s\","
 			"\"cmd_t\":\"%s/set/%s\"",
 			i ? "," : "", e->obj, plat[e->kind], nm(e->en, e->es), C.id, e->obj, e->icon, B, e->obj);
@@ -883,6 +898,9 @@ static void publish_discovery(void)
 		"\"ic\":\"mdi:stop\",\"cmd_t\":\"%s/cmd/stop\"}", nm("Stop sound", "Parar sonido"), C.id, B);
 	bprintf(&b, ",\"talk\":{\"p\":\"binary_sensor\",\"name\":\"%s\",\"uniq_id\":\"%s_talk\","
 		"\"ic\":\"mdi:account-voice\",\"stat_t\":\"%s/talk\"}", nm("Speaking", "Hablando"), C.id, B);
+	bprintf(&b, ",\"sd_card\":{\"p\":\"binary_sensor\",\"name\":\"%s\",\"uniq_id\":\"%s_sd_card\","
+		"\"ic\":\"mdi:micro-sd\",\"stat_t\":\"%s/sensors\",\"val_tpl\":\"{{value_json.sd_card}}\","
+		"\"ent_cat\":\"diagnostic\"}", nm("microSD card", "Tarjeta microSD"), C.id, B);
 
 	bprintf(&b, ",\"firmware\":{\"p\":\"update\",\"name\":\"Firmware\",\"uniq_id\":\"%s_firmware\","
 		"\"dev_cla\":\"firmware\",\"stat_t\":\"%s/update\",\"cmd_t\":\"%s/cmd/update\","

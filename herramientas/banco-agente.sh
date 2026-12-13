@@ -62,7 +62,7 @@ camera() {
 		-DCONF_FILE="\"$R/etc/burbumara.conf\"" -DVERSION_FILE="\"$R/version\"" \
 		-DOS_RELEASE="\"$R/os-release\"" -DCONF_TOOL="\"$R/conf-tool\"" -DOTA_TOOL="\"$R/ota\"" -DOTA_LAST="\"$R/ota.last\"" -DMEMINFO_FILE="\"$R/meminfo\"" \
 		-DPRUDYNT_SOCK="\"$R/prudynt.sock\"" -DRUN_DIR="\"$R/run/burbumara\"" \
-		-DMODE_FILE="\"$R/run/thingino/daynight_mode\"" -DWIFI_IF='"lo"' \
+		-DMODE_FILE="\"$R/run/thingino/daynight_mode\"" -DWIFI_IF='"lo"' -DSD_BLOCK="\"$R/sdblock\"" \
 		-DLATEST_URL="\"file://$R/latest.json\"" -DREBOOT_CMD="\"$R/reboot\"" -DFIRST_CHECK=1 \
 		-DPLAY_FIFO="\"$R/play\"" -DPLAY_CTRL="\"$R/playctl\"" -DCHIME_FILE="\"$R/timbre.wav\"" \
 		-DLATEST_TEST_URL="\"file://$R/latest-test.json\"" -DRELEASE_BASE="\"https://rel.test/v\"" \
@@ -100,7 +100,10 @@ check "online after connecting"         'until_ 10 "[ \"\$(get $T/availability)\
 get $DISC >"$BASE/disc.json"
 check "discovery is valid JSON"         'python3 -c "import json; json.load(open(\"$BASE/disc.json\"))"'
 n=$(python3 -c "import json; print(len(json.load(open('$BASE/disc.json'))['cmps']))" 2>/dev/null)
-check "discovery: 30 entities"           '[ "$n" = 30 ]'
+check "discovery: 31 entities"           '[ "$n" = 31 ]'
+# A camera without the parts (no placa.conf): no brightness, no status LED.
+check "discovery: no IR level, no LED"  'python3 -c "import json,sys; c=json.load(open(\"$BASE/disc.json\"))[\"cmps\"]; sys.exit(\"ir_level\" in c or \"status_led\" in c)"'
+check "discovery: microSD sensor"       'python3 -c "import json,sys; c=json.load(open(\"$BASE/disc.json\"))[\"cmps\"][\"sd_card\"]; sys.exit(not (c[\"p\"]==\"binary_sensor\" and c[\"val_tpl\"]==\"{{value_json.sd_card}}\"))"'
 check "discovery: English names"        'grep -q "\"Camera\"" "$BASE/disc.json" && grep -q "\"Day/night\"" "$BASE/disc.json"'
 check "discovery: model and version"    'grep -q "Test camera (T31N)" "$BASE/disc.json" && grep -q "\"sw\":\"0.1.0\"" "$BASE/disc.json"'
 # The root password box is the only "pass" allowed: write only, never a value.
@@ -114,6 +117,7 @@ check "state: day/night Auto"           '[ "$(field $T/state daynight)" = Auto ]
 check "state: codec H.265, 640x360"     '[ "$(field $T/state codec)" = H.265 ] && [ "$(field $T/state detect)" = 640x360 ]'
 check "state: mic volume 80"            '[ "$(field $T/state mic_vol)" = 80 ]'
 check "sensors: memory and mode"        '[ -n "$(field $T/sensors memory)" ] && [ "$(field $T/sensors mode)" = Day ]'
+check "sensors: no microSD card"        '[ "$(field $T/sensors sd_card)" = OFF ]'
 # free + buffers + cache - shared = 18420 kB = 18.0 MB (SwapCached not taken for Cached)
 check "sensors: memory without MemAvailable" '[ "$(field $T/sensors memory)" = 18.0 ]'
 
@@ -239,6 +243,25 @@ check "es: unknown code shown as 000"   'until_ 10 "field $T/update release_summ
 rss=$(awk '/VmRSS/ {print $2}' /proc/$AGENT/status)
 echo "      (agent resident memory here: ${rss} kB)"
 
+
+# 9b. A board with dimmable infrared LEDs and a status LED (HiSilicon's
+# placa.conf), and a microSD card in: those entities appear and work.
+kill $AGENT 2>/dev/null; wait $AGENT 2>/dev/null
+mosquitto_pub -p $PORT -t $DISC -r -n
+camera placa ""
+mkdir -p "$R/etc/burbumara" "$R/sdblock"
+printf 'IRLED_PIN=54\nIRLED_PWM=3\nIRLED_PWM_MUX="0x112C006C 2"\nLED_OK_PIN=53\nLED_FAIL_PIN=52\n' >"$R/etc/burbumara/placa.conf"
+agent
+check "placa: online"                   'until_ 10 "[ \"\$(get $T/availability)\" = online ]"'
+check "placa: IR level and LED shown"   'until_ 5 "get $DISC | grep -q status_led" && get $DISC | grep -q "\"ir_level\":{\"p\":\"number\""'
+check "placa: IR level 100, LED OFF"    '[ "$(field $T/state ir_level)" = 100 ] && [ "$(field $T/state status_led)" = OFF ]'
+check "placa: microSD card in"          '[ "$(field $T/sensors sd_card)" = ON ]'
+put $T/set/ir_level 40
+check "placa: IR level 40"              'until_ 10 "[ \"\$(field $T/state ir_level)\" = 40 ]" && grep -q "^IR_LEVEL=40$" "$R/etc/burbumara.conf"'
+put $T/set/ir_level 0; put $T/set/ir_level 101; sleep 1
+check "placa: IR level out of range"    '[ "$(field $T/state ir_level)" = 40 ]'
+put $T/set/status_led ON
+check "placa: status LED ON"            'until_ 10 "[ \"\$(field $T/state status_led)\" = ON ]" && grep -q "^STATUS_LED=on$" "$R/etc/burbumara.conf"'
 # 10. No MQTT_HOST: the agent exits on its own, quietly.
 camera nomqtt ""; sed -i '/MQTT_HOST/d' "$R/etc/burbumara.conf"
 "$R/agente"; rc=$?

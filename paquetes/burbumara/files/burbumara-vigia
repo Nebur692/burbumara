@@ -12,6 +12,9 @@
 #   - a new prudynt process at night: put its ISP back in night mode.
 #   - standby (/run/burbumara/standby) or the WiFi setup portal: do nothing
 #     about the video.
+#   - the status LED, on a board that has one (burbumara-led): ok, fallo
+#     (no video, frames missing or no WiFi) or apagado (standby), told
+#     only when it changes.
 #   - every minute: the Home Assistant link is running (when MQTT_HOST is
 #     set), standby or not; never while a firmware update runs.
 #
@@ -29,18 +32,29 @@ QUIET_AFTER=21600       # 6 h of uptime: the reboot brake starts over
 BRAKED_RETRY=${VIGIA_BRAKED_RETRY:-300} # with the brake on, retry the video every 5 min
 STATE=/run/burbumara
 MODE_FILE=/run/thingino/daynight_mode
+# Thingino (Ingenic) or OpenIPC (HiSilicon), written by the package at build time.
+PLATFORM_FILE=/usr/share/burbumara/plataforma
+if [ "$(cat "$PLATFORM_FILE" 2>/dev/null)" = openipc ]; then
+	VIDEO_INIT=/etc/init.d/S95prudynt
+	NIGHT_AGAIN="burbumara-daynight resync"
+else
+	VIDEO_INIT=/etc/init.d/S31prudynt
+	NIGHT_AGAIN="daynight night"
+fi
 AGENT_PID=/run/burbumara-agente.pid
 AGENT_INIT=/etc/init.d/S92burbumara-agente
 OTA_LOCK=/run/burbumara/ota.lock
 CONF=/etc/burbumara.conf
 AGENT_EVERY=6           # 6 x 10 s
+LED_CMD=$(command -v burbumara-led)
+WIFI_STATE=/sys/class/net/wlan0/operstate
 
 log() { logger -t "$TAG" "$*"; }
 uptime_s() { cut -d. -f1 /proc/uptime; }
 
 restart_video() {
 	log "E-video: $1: restarting the video"
-	/etc/init.d/S31prudynt restart >/dev/null 2>&1
+	"$VIDEO_INIT" restart >/dev/null 2>&1
 	echo "$(uptime_s)" >>"$STATE/restarts"
 }
 
@@ -58,7 +72,7 @@ reboots_used() {
 
 mkdir -p "$STATE"
 : >"$STATE/restarts"
-s0=0; s1=0; dead=0; last_braked=0; synced_pid=""; tick=0
+s0=0; s1=0; dead=0; last_braked=0; synced_pid=""; tick=0; led_last=""
 
 # The Home Assistant link: back up if it died (a crash must not leave the
 # camera "unavailable" in HA until the next reboot).
@@ -71,11 +85,25 @@ check_agent() {
 	"$AGENT_INIT" restart >/dev/null 2>&1
 }
 
+# led ok|fallo|apagado: the status LED, only when its state changes
+led() {
+	[ "$1" = "$led_last" ] && return 0
+	"$LED_CMD" "$1" >/dev/null 2>&1 && led_last=$1
+}
+
 while true; do
 	sleep "$INTERVAL"
 
 	tick=$((tick + 1))
 	[ $((tick % AGENT_EVERY)) = 0 ] && check_agent
+
+	# the LED shows how the last round left things
+	if [ -n "$LED_CMD" ]; then
+		if [ -f "$STATE/standby" ]; then led apagado
+		elif [ -f /run/portal_mode ] || [ "$(cat "$WIFI_STATE" 2>/dev/null)" != up ] ||
+			[ $dead -gt 0 ] || [ $s0 -gt 0 ] || [ $s1 -gt 0 ] || ! pidof prudynt >/dev/null 2>&1; then led fallo
+		else led ok; fi
+	fi
 
 	# A long healthy run clears the reboot brake.
 	[ "$(uptime_s)" -gt $QUIET_AFTER ] && [ -s "$REBOOT_LOG" ] && rm -f "$REBOOT_LOG"
@@ -96,7 +124,7 @@ while true; do
 		pid=$(pidof prudynt)
 		if [ "$pid" != "$synced_pid" ] && [ -n "$m" ]; then
 			if [ "$(cat "$MODE_FILE" 2>/dev/null)" = night ]; then
-				daynight night >/dev/null 2>&1 && log "new video process at night: night mode set again"
+				$NIGHT_AGAIN >/dev/null 2>&1 && log "new video process at night: night mode set again"
 			fi
 			synced_pid=$pid
 		fi

@@ -1,0 +1,39 @@
+BurbuMara: two-way talk from the first RTSP client.
+
+The backchannel worker keeps the talking client in currentSessionId and
+uses 0 for "nobody is talking". The RTSP server filled clientSessionId
+with the client's slot number, and slot 0 is a real one: the first client
+to connect, which on a camera watched by Frigate is go2rtc's lasting
+connection, the one go2rtc also sends talk on. Its every packet was then
+taken for the start of a new call: the worker queued the 60 ms start
+cushion before each 20 ms packet, and the voice came out cut up and
+stretched to four times its length, further behind with every word.
+
+Number the clients from 1 when handing their audio to the worker.
+
+diff -ruN a/src/network/rtsp/RtspServer.cpp b/src/network/rtsp/RtspServer.cpp
+--- a/src/network/rtsp/RtspServer.cpp	2026-12-13 00:30:35.776171631 +0100
++++ b/src/network/rtsp/RtspServer.cpp	2026-12-13 00:30:35.780171586 +0100
+@@ -615,8 +615,10 @@
+                                 frame.payload.assign(payload,
+                                                      payload + payloadLen);
+                                 frame.format = fmt;
++                                // +1: 0 means "no talk session" to the
++                                // backchannel worker, and slot 0 is a real one
+                                 frame.clientSessionId =
+-                                    static_cast<unsigned>(s->sessionsIndex);
++                                    static_cast<unsigned>(s->sessionsIndex) + 1;
+                                 frame.seq = rtpSeq;
+                                 frame.hasSeq = true;
+                                 if (!global_backchannel->inputQueue->write(
+@@ -1123,7 +1125,9 @@
+                 BackchannelFrame frame;
+                 frame.payload.assign(rtp + rtpOff, rtp + rtpOff + payloadLen);
+                 frame.format = fmt;
+-                frame.clientSessionId = static_cast<unsigned>(s->sessionsIndex);
++                // +1: 0 means "no talk session" to the backchannel worker,
++                // and slot 0 (the first client, often Frigate's go2rtc) is a real one
++                frame.clientSessionId = static_cast<unsigned>(s->sessionsIndex) + 1;
+                 frame.seq = rtpSeq;
+                 frame.hasSeq = true;
+                 global_backchannel->inputQueue->write(std::move(frame));

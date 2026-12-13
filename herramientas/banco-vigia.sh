@@ -24,8 +24,9 @@ until_() { for _ in $(seq $(($1 * 10))); do eval "$2" && return 0; sleep 0.1; do
 calls() { grep -c "^$1\$" "$R/calls"; }
 
 # A camera root with the watchdog and prudynt's stand-ins.
-camera() {
-	mkroot "$1"; R=$BASE/$1
+camera() { # camera <name> [openipc]
+	mkroot "$1" "${2:-thingino}"; R=$BASE/$1
+	[ "${2:-}" = openipc ] && V=S95prudynt || V=S31prudynt
 	mkdir -p "$R/run/burbumara" "$R/run/thingino"
 	echo "1000.00 900.00" >"$R/proc/uptime"
 	echo 101 >"$R/pid"; : >"$R/metrics"; echo day >"$R/run/thingino/daynight_mode"
@@ -34,15 +35,16 @@ camera() {
 	printf '#!/bin/sh\n[ "$1" = metrics ] && cat "$ROOT/metrics"\n' >"$R/bin/prudyntctl"
 	printf '#!/bin/sh\necho reboot >>"$ROOT/calls"\n' >"$R/bin/reboot"
 	# Restarting the video gives prudynt a new PID, like the real one.
-	printf '#!/bin/sh\necho "S31prudynt $*" >>"$ROOT/calls"\necho $(( $(cat "$ROOT/pid" 2>/dev/null || echo 500) + 1 )) >"$ROOT/pid"\n' \
-		>"$R/etc/init.d/S31prudynt"
-	chmod +x "$R/bin/pidof" "$R/bin/prudyntctl" "$R/bin/reboot" "$R/etc/init.d/S31prudynt"
+	printf '#!/bin/sh\necho "%s $*" >>"$ROOT/calls"\necho $(( $(cat "$ROOT/pid" 2>/dev/null || echo 500) + 1 )) >"$ROOT/pid"\n' "$V" \
+		>"$R/etc/init.d/$V"
+	chmod +x "$R/bin/pidof" "$R/bin/prudyntctl" "$R/bin/reboot" "$R/etc/init.d/$V"
 	# This busybox may run its OWN applet before a stand-in on the PATH (it
 	# did with logger): reboot, pidof and logger are called by full path, or
 	# the bench would reboot the machine it runs on.
 	sed -e "1s|^#!/bin/sh|#!$R/bin/sh|" -e "s|/etc/|$R/etc/|g" -e "s|/run/|$R/run/|g" \
 		-e "s|/proc/uptime|$R/proc/uptime|g" -e "s|^\([[:space:]]*\)reboot$|\1$R/bin/reboot|" \
 		-e "s|pidof prudynt|$R/bin/pidof prudynt|g" -e "s|logger -t|$R/bin/logger -t|g" \
+		-e "s|^PLATFORM_FILE=/usr/share/burbumara/plataforma$|PLATFORM_FILE=$R/plataforma|" \
 		"$FILES/burbumara-vigia" >"$R/bin/burbumara-vigia"
 	if grep -qE '(^|[^/])\b(reboot|pidof|logger)\b' <(grep -v '^[[:space:]]*#' "$R/bin/burbumara-vigia" | sed 's/[[:space:]]#.*//' |
 		sed "s|$R/bin/[a-z]*||g; s|\"[^\"]*\"||g"); then
@@ -130,6 +132,16 @@ check "link dead during update: no"      '[ "$(calls "S92burbumara-agente restar
 stop
 agent_root agentoff "MQTT_PORT=1883"; start; sleep 1.5
 check "no MQTT_HOST: link left off"      '[ "$(calls "S92burbumara-agente restart")" = 0 ]'
+stop
+
+# 9. On OpenIPC: the video is S95prudynt, and a new prudynt at night is
+# brought back with burbumara-daynight (Thingino's daynight is not there).
+camera oinight openipc; echo night >"$R/run/thingino/daynight_mode"; metrics 1 100 0 -1; start
+check "oi night: resync once it answers" 'until_ 5 "[ \"\$(calls \"burbumara-daynight resync\")\" = 1 ]"'
+check "oi night: not Thingino's command" '[ "$(calls "daynight night")" = 0 ]'
+stop
+camera oidead openipc; : >"$R/pid"; start
+check "oi dead: S95prudynt restarted"    'until_ 5 "[ \"\$(calls \"S95prudynt restart\")\" -ge 1 ]" && [ "$(calls "S31prudynt restart")" = 0 ]'
 stop
 
 echo "---"; [ $fails = 0 ] && echo "ALL OK" || echo "$fails FAILED"

@@ -1,0 +1,15 @@
+config BR2_PACKAGE_BURBUMARA_PRUDYNT
+	bool "burbumara-prudynt"
+	depends on BR2_PACKAGE_BURBUMARA_IMP
+	depends on BR2_INSTALL_LIBSTDCPP
+	select BR2_PACKAGE_BURBUMARA_JCT
+	select BR2_PACKAGE_OPUS_OPENIPC
+	select BR2_PACKAGE_LIBCURL_OPENIPC
+	help
+	  prudynt, the streamer of the Thingino cameras, on a HiSilicon
+	  camera: the same commit and the same patches, built against
+	  burbumara-imp. RTSP with H.264/H.265 and Opus for Frigate,
+	  the speaker, privacy (H.264 streams only: prudynt covers them
+	  with a black frame it builds) and the control socket.
+
+	  https://github.com/themactep/prudynt-t

@@ -1,0 +1,21 @@
+# Changes to OpenIPC's default U-Boot environment for this camera, written
+# to the flash at install time (herramientas/env-openipc.py builds env.bin
+# from the bootloader's own defaults plus these lines).
+# No secrets here: WiFi, name and time zone come from the SD card.
+
+# The 16 MB layout (U-Boot's own mtdpartsnor16m, whose default is the 8 MB
+# one), except that rootfs_data stops at 0xF90000: the last 448 KB are
+# Xiaomi's cfg and para, the only data unique to each camera (its ID, keys
+# and factory MAC). They survive a factory reset and are never written by
+# BurbuMara, so going back to Xiaomi's firmware stays possible; Linux sees
+# them read-only.
+mtdparts=hi_sfc:256k(boot),64k(env),3072k(kernel),10240k(rootfs),2304k(rootfs_data),384k(xiaomi_cfg)ro,64k(xiaomi_para)ro
+
+# 64 MB of RAM, 35 for Linux and the rest for video: the split Xiaomi's own
+# firmware uses on this camera (osmem 35M).
+totalmem=64M
+osmem=35M
+
+# The memory allocator OpenIPC picks for 64 MB boards; set now, or it writes
+# it itself and restarts the camera once on the first boot.
+extras=mmz_allocator=hisi

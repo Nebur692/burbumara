@@ -14,17 +14,42 @@
 #
 # Where each setting lives (so there is a single truth for each one):
 #   video and audio  -> /etc/prudynt.user.json (prudynt's user layer)
-#   day/night and IR -> /etc/thingino.json (daynightd)
+#   day/night and IR -> daynightd's settings (DAYNIGHT_JSON below)
 #   the rest         -> /etc/burbumara.conf (mode 600: holds MQTT_PASS)
 # All of them are in the data partition and are kept by updates.
+#
+# The same script on Thingino (Ingenic) and OpenIPC (HiSilicon); what differs
+# is set here, from the platform the package wrote at build time.
 #
 # BurbuMara (c) Nebur692 - GPL-2.0
 
 export LC_ALL=C
+PLATFORM_FILE=/usr/share/burbumara/plataforma
+PLATFORM=$(cat "$PLATFORM_FILE" 2>/dev/null)
+case "$PLATFORM" in
+openipc)
+	VIDEO_INIT=S95prudynt
+	DAYNIGHT_INIT=S96burbumara-placa
+	DAYNIGHT_JSON=/etc/burbumara/daynight.json
+	DAYNIGHT_CMD=burbumara-daynight
+	HOSTNAME_INIT=S31hostname ;;
+*)
+	PLATFORM=thingino
+	VIDEO_INIT=S31prudynt
+	DAYNIGHT_INIT=S10daynightd
+	DAYNIGHT_JSON=/etc/thingino.json
+	DAYNIGHT_CMD=daynight
+	HOSTNAME_INIT=S04hostname ;;
+esac
+# OpenIPC: the clock's settings (busybox ntpd, and TZ as a POSIX rule, which
+# musl reads with no zone database), and the time zone names the image knows.
+NTP_CONF=/etc/ntp.conf
+TZ_FILE=/etc/TZ
+TZ_NAME=/etc/timezone
+ZONES=/usr/share/burbumara/zonas
 SAVED=/etc/burbumara.conf
 PRUDYNT_USER=/etc/prudynt.user.json
 PRUDYNT_BASE=/etc/prudynt.json
-THINGINO_JSON=/etc/thingino.json
 RUN=/run/burbumara
 DAYNIGHTD_PID=/run/daynightd.pid
 MODE_FILE=/run/thingino/daynight_mode
@@ -41,9 +66,13 @@ SD_DONE=/etc/burbumara-sd.applied
 REBOOT=/sbin/reboot
 HOSTNAME_CMD=/bin/hostname
 # The settings Home Assistant may change with "set".
-SETTABLE=" STANDBY DAYNIGHT IR_LEDS FLIP MAINS_HZ CODEC_CH0 DETECT_RES MIC MIC_VOL SPEAKER SPK_VOL IPV6 ROOT_PASS TEST_VERSIONS "
+SETTABLE=" STANDBY DAYNIGHT IR_LEDS IR_LEVEL STATUS_LED FLIP MAINS_HZ CODEC_CH0 DETECT_RES MIC MIC_VOL SPEAKER SPK_VOL IPV6 ROOT_PASS TEST_VERSIONS "
 CHPASSWD=/usr/sbin/chpasswd
 IPV6_CONF=/proc/sys/net/ipv6/conf
+# The board's parts (HiSilicon: the camera's placa.conf); a setting for a part
+# the camera does not have is refused and not shown to Home Assistant.
+PLACA_CONF=/etc/burbumara/placa.conf
+LED_CMD=burbumara-led
 
 log() { logger -t "$TAG" "$*"; echo "$TAG: $*" >&2; }
 bad() { log "E-ajuste: $*: ignored"; return 1; }
@@ -84,7 +113,7 @@ json_user_str() { # key value
 	rm -f "$PRUDYNT_USER.in"
 }
 json_th() { # daynightd settings: key value
-	jct "$THINGINO_JSON" set "$1" "$2" >/dev/null 2>&1 || log "E-ajuste: could not set $1"
+	jct "$DAYNIGHT_JSON" set "$1" "$2" >/dev/null 2>&1 || log "E-ajuste: could not set $1"
 }
 # Live value of a prudynt setting: the user layer wins over the image's file.
 eff() {
@@ -92,18 +121,55 @@ eff() {
 	[ -n "$v" ] || v=$(jct "$PRUDYNT_BASE" get "$1" 2>/dev/null)
 	echo "$v" | tr -d '"'
 }
-th() { jct "$THINGINO_JSON" get "$1" 2>/dev/null | tr -d '"'; }
+th() { jct "$DAYNIGHT_JSON" get "$1" 2>/dev/null | tr -d '"'; }
 
 standby() { [ -e "$RUN/standby" ]; }
 svc() { [ -x "/etc/init.d/$1" ] && "/etc/init.d/$1" "$2" >/dev/null 2>&1; }
 # Tell the running streamer at once (nothing to do while it is stopped).
 live() { standby || ! command -v prudyntctl >/dev/null || prudyntctl json "$1" >/dev/null 2>&1; }
-video_restart() { standby || svc S31prudynt restart; }
+video_restart() { standby || svc "$VIDEO_INIT" restart; }
 daynightd_reload() { [ -f "$DAYNIGHTD_PID" ] && kill -HUP "$(cat "$DAYNIGHTD_PID")" 2>/dev/null; }
 is_night() { [ "$(cat "$MODE_FILE" 2>/dev/null)" = night ]; }
-ir_leds() { light ir850 "$1" >/dev/null 2>&1; light ir940 "$1" >/dev/null 2>&1; }
+ir_leds() {
+	if [ "$PLATFORM" = openipc ]; then "$DAYNIGHT_CMD" ir "$1" >/dev/null 2>&1
+	else light ir850 "$1" >/dev/null 2>&1; light ir940 "$1" >/dev/null 2>&1; fi
+}
+# wifi_set <name> <password>: the network the camera joins at the next start.
+wifi_set() {
+	if [ "$PLATFORM" = openipc ]; then
+		# OpenIPC reads them from the bootloader's environment when the WiFi
+		# comes up; nothing checks them on the way, so the WPA2 rules here
+		n=${#1}; p=${#2}
+		[ "$n" -ge 1 ] && [ "$n" -le 32 ] && [ "$p" -ge 8 ] && [ "$p" -le 63 ] || return 1
+		fw_setenv wlanssid "$1" >/dev/null 2>&1 && fw_setenv wlanpass "$2" >/dev/null 2>&1
+	else
+		wlan configure "$1" "$2" >/dev/null 2>&1
+	fi
+}
+# tz_set <name>: Europe/Madrid and the like; refused if the image does not know it.
+tz_set() {
+	if [ "$PLATFORM" = openipc ]; then
+		rule=$(awk -v z="$1" '$1 == z { print $2; exit }' "$ZONES" 2>/dev/null)
+		[ -n "$rule" ] || return 1
+		echo "$rule" >"$TZ_FILE" && echo "$1" >"$TZ_NAME"
+	else
+		timectl set-timezone "$1" --source user >/dev/null 2>&1
+	fi
+}
+ntp_set() { # ntp_set <server>...
+	if [ "$PLATFORM" = openipc ]; then
+		for s in "$@"; do echo "server $s iburst"; done >"$NTP_CONF.tmp" && mv "$NTP_CONF.tmp" "$NTP_CONF"
+	else
+		timectl set-ntp "$@" --source user >/dev/null 2>&1
+	fi
+}
+wifi_mac_set() {
+	if [ "$PLATFORM" = openipc ]; then fw_setenv wlanmac "$1" >/dev/null 2>&1
+	else jct "$DAYNIGHT_JSON" set wlan.mac "$1" >/dev/null 2>&1; fi
+}
 onoff() { case "$1" in on | ON | 1 | true) echo on ;; off | OFF | 0 | false) echo off ;; esac; }
 tf() { [ "$1" = on ] && echo true || echo false; }
+has() { [ -n "$(val "$1" "$PLACA_CONF" 2>/dev/null)" ]; } # has <placa.conf key>
 vol() { # -30..120, prudynt's range
 	echo "$1" | grep -qE '^-?[0-9]{1,3}$' && [ "$1" -ge -30 ] && [ "$1" -le 120 ]
 }
@@ -118,28 +184,30 @@ apply_key() {
 		echo "$c" | grep -qE '^[A-Z][A-Z]$' || { bad "COUNTRY must be two letters (ES, FR, US...)"; return 1; }
 		save COUNTRY "$c"; log "WiFi country $c (applied when the WiFi driver loads)" ;;
 	WIFI_MAC) # keep the factory address (printed on the label): DHCP reservations
-		# are made against it, and Thingino would otherwise make up a new one.
+		# are made against it, and the system would otherwise make up a new one.
 		m=$(echo "$v" | tr 'A-F-' 'a-f:')
 		echo "$m" | grep -qE '^[0-9a-f][02468ace](:[0-9a-f]{2}){5}$' && [ "$m" != 00:00:00:00:00:00 ] ||
 			{ bad "WIFI_MAC must look like E4:AA:EC:12:34:56"; return 1; }
-		json_th wlan.mac "$m"; log "WiFi MAC $m (applied when the WiFi starts)" ;;
+		wifi_mac_set "$m" || { log "E-ajuste: could not set wlan.mac"; return 0; }
+		log "WiFi MAC $m (applied when the WiFi starts)" ;;
 	HOSTNAME)
 		echo "$v" | grep -qE '^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$' ||
 			{ bad "HOSTNAME may only use letters, digits and '-'"; return 1; }
 		echo "$v" >/etc/hostname; save HOSTNAME "$v"
-		# In effect now, not only from the next boot: S04hostname already ran
+		# In effect now, not only from the next boot: the hostname script already ran
 		# (first boot: the DHCP request would carry the generated name).
-		"$HOSTNAME_CMD" -F /etc/hostname 2>/dev/null; svc S04hostname start ;;
-	TZ) # through timectl, Thingino's one gate for the clock: as the user's
+		"$HOSTNAME_CMD" -F /etc/hostname 2>/dev/null; svc "$HOSTNAME_INIT" start ;;
+	TZ) # Thingino: through timectl, its one gate for the clock, as the user's
 		# choice, so a timezone sent by the router's DHCP does not replace it.
+		# OpenIPC: the zone's rule in /etc/TZ, read by every program at start.
 		echo "$v" | grep -qE '^[A-Za-z0-9_+/-]+$' || { bad "TZ must be a name like Europe/Madrid"; return 1; }
-		timectl set-timezone "$v" --source user >/dev/null 2>&1 ||
+		tz_set "$v" ||
 			{ bad "TZ $v is not a known time zone"; return 1; }
 		save TZ "$v" ;;
 	NTP)
 		echo "$v" | grep -qE '^[A-Za-z0-9.,:-]+$' || { bad "NTP must be host names separated by commas"; return 1; }
 		# shellcheck disable=SC2046 # one argument per server
-		timectl set-ntp $(echo "$v" | tr ',' ' ') --source user >/dev/null 2>&1 ||
+		ntp_set $(echo "$v" | tr ',' ' ') ||
 			{ bad "NTP servers $v could not be set"; return 1; }
 		save NTP "$v" ;;
 	RTSP_USER) json_user_str rtsp.username "$v" ;;
@@ -169,7 +237,7 @@ apply_key() {
 		case "$(onoff "$v")" in
 		on)
 			save STANDBY 1; mkdir -p "$RUN"; : >"$RUN/standby"
-			if [ "$now" = 1 ]; then svc S31prudynt stop; svc S10daynightd stop; ir_leds off; fi
+			if [ "$now" = 1 ]; then svc "$VIDEO_INIT" stop; svc "$DAYNIGHT_INIT" stop; ir_leds off; fi
 			# The mode is daynightd's, and daynightd is stopped: on waking its
 			# last word would pass for the present (the watchdog put back a
 			# night that had ended hours before, 12-12). Waking, it decides anew.
@@ -177,7 +245,7 @@ apply_key() {
 			log "standby: camera off" ;;
 		off)
 			save STANDBY 0; rm -f "$RUN/standby"
-			if [ "$now" = 1 ]; then svc S10daynightd start; svc S31prudynt start; fi
+			if [ "$now" = 1 ]; then svc "$DAYNIGHT_INIT" start; svc "$VIDEO_INIT" start; fi
 			log "standby: camera on" ;;
 		*) bad "STANDBY must be 1 or 0"; return 1 ;;
 		esac ;;
@@ -186,7 +254,7 @@ apply_key() {
 		json_th daynight.force_mode "$m"
 		if [ "$now" = 1 ] && ! standby; then
 			daynightd_reload
-			[ -n "$m" ] && daynight "$m" >/dev/null 2>&1
+			[ -n "$m" ] && "$DAYNIGHT_CMD" "$m" >/dev/null 2>&1
 		fi ;;
 	IR_LEDS) # off: e.g. behind a window, where the IR light bounces off the glass
 		o=$(onoff "$v"); [ -n "$o" ] || { bad "IR_LEDS must be on or off"; return 1; }
@@ -195,6 +263,19 @@ apply_key() {
 			daynightd_reload
 			is_night && ir_leds "$o"
 		fi ;;
+	IR_LEVEL) # the infrared LEDs' brightness, 1-100 %: less for a close wall
+		has IRLED_PWM || { bad "this camera cannot dim its infrared LEDs"; return 1; }
+		echo "$v" | grep -qE '^[0-9]{1,3}$' && [ "$v" -ge 1 ] && [ "$v" -le 100 ] ||
+			{ bad "IR_LEVEL must be a number from 1 to 100"; return 1; }
+		save IR_LEVEL "$v"
+		[ "$now" = 1 ] && ! standby && "$DAYNIGHT_CMD" ir level >/dev/null 2>&1
+		log "infrared brightness $v %" ;;
+	STATUS_LED) # off by default: no light that shows the camera, or bounces off a window
+		has LED_OK_PIN || has LED_FAIL_PIN || { bad "this camera has no status LED"; return 1; }
+		o=$(onoff "$v"); [ -n "$o" ] || { bad "STATUS_LED must be on or off"; return 1; }
+		save STATUS_LED "$o"
+		[ "$now" = 1 ] && "$LED_CMD" refresh >/dev/null 2>&1
+		log "status LED $o" ;;
 	FLIP) # upside-down mounting: rotate the picture 180 degrees
 		o=$(onoff "$v"); [ -n "$o" ] || { bad "FLIP must be on or off"; return 1; }
 		json_user image.vflip "$(tf "$o")"; json_user image.hflip "$(tf "$o")"
@@ -238,7 +319,7 @@ apply_file() {
 
 	ssid=$(val WIFI_SSID "$f"); pass=$(val WIFI_PASS "$f")
 	if [ -n "$ssid" ]; then
-		if wlan configure "$ssid" "$pass" >/dev/null 2>&1; then log "WiFi network set"
+		if wifi_set "$ssid" "$pass"; then log "WiFi network set"
 		else log "E-wifi: the WiFi name or password was rejected (WPA2 needs 8-63 characters)"; fi
 	fi
 	for k in COUNTRY WIFI_MAC HOSTNAME TZ NTP RTSP_USER RTSP_PASS LANGUAGE $SETTABLE \
@@ -258,6 +339,10 @@ state() {
 	s=$(val STANDBY "$SAVED" 2>/dev/null); echo "STANDBY=${s:-0}"
 	m=$(th daynight.force_mode); echo "DAYNIGHT=${m:-auto}"
 	[ "$(th daynight.controls.ir850)" = false ] && echo IR_LEDS=off || echo IR_LEDS=on
+	if has IRLED_PWM; then v=$(val IR_LEVEL "$SAVED" 2>/dev/null); echo "IR_LEVEL=${v:-100}"; fi
+	if has LED_OK_PIN || has LED_FAIL_PIN; then
+		[ "$(val STATUS_LED "$SAVED" 2>/dev/null)" = on ] && echo STATUS_LED=on || echo STATUS_LED=off
+	fi
 	[ "$(eff image.vflip)" = true ] && echo FLIP=on || echo FLIP=off
 	case "$(eff image.anti_flicker)" in 1) echo MAINS_HZ=50 ;; 2) echo MAINS_HZ=60 ;; *) echo MAINS_HZ=off ;; esac
 	[ "$(eff stream0.format)" = H264 ] && echo CODEC_CH0=h264 || echo CODEC_CH0=h265

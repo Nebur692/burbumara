@@ -64,6 +64,13 @@ WIFI_PASS=
 #DAYNIGHT=auto
 # Infrared LEDs: on (default) or off (e.g. behind a window: IR bounces off glass).
 #IR_LEDS=on
+# Their brightness, 1-100 % (default 100), less for a wall close by. Only on a
+# camera whose LEDs are dimmable (Xiaomi MJSXJ02HL).
+#IR_LEVEL=100
+
+# --- Status LED (only on a camera that has one: Xiaomi MJSXJ02HL) ---
+# off (default: no light) or on (blue: all is well; orange: video or WiFi down).
+#STATUS_LED=off
 
 # --- Audio (Frigate two-way talk uses the speaker) ---
 #MIC=on

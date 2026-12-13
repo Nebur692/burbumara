@@ -1,0 +1,131 @@
+#!/bin/sh
+# burbumara-daynight day|night|resync|ir on|off|level
+#
+# What daynightd runs when it decides (its "script_path"): the infrared cut
+# filter, the infrared LEDs and prudynt's colour, each one only if
+# daynight.controls in /etc/burbumara/daynight.json allows it. daynightd
+# itself records the mode in /run/thingino/daynight_mode.
+#
+# "resync" is for prudynt's start: a new prudynt starts in colour, so at
+# night it is told again, once its control socket is up.
+#
+# "ir on|off" switches the infrared LEDs alone (burbumara-conf, IR_LEDS at night);
+# "ir level" sets them again at IR_LEVEL, if it is night and they are on.
+#
+# BurbuMara (c) Nebur692 - GPL-2.0
+
+. /usr/lib/burbumara/placa.sh
+
+CONF=/etc/burbumara/daynight.json
+SOCK=/run/prudynt/prudynt.sock
+
+# control <name>: is daynight.controls.<name> on? (on unless set to false)
+control() {
+	[ "$(jct "$CONF" get "daynight.controls.$1" 2>/dev/null)" != false ]
+}
+
+ircut() {
+	[ -n "$IRCUT_DAY_PIN" ] && [ -n "$IRCUT_NIGHT_PIN" ] || return 0
+	if [ "$IRCUT_MODE" = level ]; then
+		# a driver that holds the filter by level (the stock firmware's way
+		# on the MJSXJ02HL): out = the day pin, 100 ms, then the night pin,
+		# both left high; back = both low
+		if [ "$1" = day ]; then
+			pin_set "$IRCUT_DAY_PIN" 0 && pin_set "$IRCUT_NIGHT_PIN" 0
+		else
+			pin_set "$IRCUT_DAY_PIN" 1 && usleep 100000 && pin_set "$IRCUT_NIGHT_PIN" 1
+		fi
+		return
+	fi
+	# a coil, not a level: a short pulse on one side, then both at rest
+	if [ "$1" = day ]; then
+		pin_set "$IRCUT_NIGHT_PIN" 0 && pin_set "$IRCUT_DAY_PIN" 1
+	else
+		pin_set "$IRCUT_DAY_PIN" 0 && pin_set "$IRCUT_NIGHT_PIN" 1
+	fi || return 1
+	usleep 150000
+	pin_set "$IRCUT_DAY_PIN" 0 && pin_set "$IRCUT_NIGHT_PIN" 0
+}
+
+# the LEDs' brightness, 1-100 % (burbumara-conf IR_LEVEL; full if unset)
+ir_level() {
+	v=$(sed -n 's/^IR_LEVEL=//p' /etc/burbumara.conf 2>/dev/null | tail -n 1)
+	case "$v" in '' | *[!0-9]*) echo 100 ;; *) [ "$v" -ge 1 ] && [ "$v" -le 100 ] && echo "$v" || echo 100 ;; esac
+}
+
+# On a board whose LEDs hang from a PWM channel (IRLED_PWM), the pin is
+# muxed to it and the duty sets the brightness. The GPIO is set as well,
+# always: with the pin on the PWM it does nothing, and if the PWM cannot be
+# used the LEDs still go on and off as a plain pin.
+irled_pwm() {
+	[ -n "$IRLED_PWM" ] && [ -n "$IRLED_PWM_MUX" ] && command -v burbumara-pwm >/dev/null || return 0
+	set -- "$1" $IRLED_PWM_MUX
+	m=$(devmem "$2" 32 2>/dev/null) || return 1
+	n=$(( (m & ~0xF) | $3 ))
+	[ $((m)) = $n ] || devmem "$2" 32 "$n" || return 1
+	p=${IRLED_PWM_PERIOD:-3000}
+	if [ "$1" = night ]; then d=$((p * $(ir_level) / 100)); else d=0; fi
+	burbumara-pwm "$IRLED_PWM" "$p" "$d" >/dev/null 2>&1
+}
+
+irled() {
+	if [ "$1" = night ]; then pin_set "$IRLED_PIN" "${IRLED_ON:-1}"
+	else pin_set "$IRLED_PIN" "$(pin_off "${IRLED_ON:-1}")"; fi || return 1
+	irled_pwm "$1" || logger -t burbumara "E-placa: the infrared PWM could not be set: the LEDs at full"
+	return 0
+}
+
+# colour by day, black and white at night (prudynt's image.running_mode)
+# with the image settings the Thingino cameras use for each mode (their
+# patch 0101, as Xiaomi's own firmware sets them): at night the highlights
+# held down hard and no anti-flicker; by day the user's anti-flicker back
+colour() {
+	if [ "$1" = night ]; then
+		j='{"image":{"running_mode":1,"anti_flicker":0,"highlight_depress":10}}'
+	else
+		j="{\"image\":{\"running_mode\":0,\"anti_flicker\":$(anti_flicker),\"highlight_depress\":3}}"
+	fi
+	prudyntctl json "$j" 2>/dev/null | grep -q '"running_mode"'
+}
+# the user's anti-flicker: prudynt's user layer, then the image's settings
+anti_flicker() {
+	for f in /etc/prudynt.user.json /etc/prudynt.json; do
+		v=$(jct "$f" get image.anti_flicker 2>/dev/null) && case "$v" in [0-2]) echo "$v"; return ;; esac
+	done
+	echo 1
+}
+
+apply() {
+	r=0
+	# by night the LEDs go on after the filter is out, by day off before
+	# it comes back: never infrared light through the filter
+	if [ "$1" = night ]; then
+		control ircut && { ircut night || r=1; }
+		control ir850 && { irled night || r=1; }
+	else
+		control ir850 && { irled day || r=1; }
+		control ircut && { ircut day || r=1; }
+	fi
+	control color && { colour "$1" || { logger -t burbumara-daynight "prudynt did not take $1 colour"; r=1; }; }
+	return $r
+}
+
+case "$1" in
+	day|night)
+		apply "$1" ;;
+	ir)
+		case "$2" in
+		on) irled night ;;
+		off) irled day ;;
+		level) [ "$(cat /run/thingino/daynight_mode 2>/dev/null)" = night ] && control ir850 && irled night ;;
+		*) echo "Usage: $0 ir on|off|level" >&2; exit 1 ;;
+		esac ;;
+	resync)
+		[ "$(cat /run/thingino/daynight_mode 2>/dev/null)" = night ] || exit 0
+		control color || exit 0
+		i=0
+		while [ ! -S "$SOCK" ] && [ $i -lt 60 ]; do sleep 1; i=$((i + 1)); done
+		colour night ;;
+	*)
+		echo "Usage: $0 day|night|resync|ir on|off|level" >&2; exit 1 ;;
+esac

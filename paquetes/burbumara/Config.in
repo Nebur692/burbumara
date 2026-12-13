@@ -1,9 +1,12 @@
 config BR2_PACKAGE_BURBUMARA
 	bool "BurbuMara"
-	depends on BR2_PACKAGE_THINGINO_JCT
-	select BR2_PACKAGE_MBEDTLS
+	# Thingino (Ingenic cameras) or OpenIPC (HiSilicon cameras). Each
+	# build only knows its own symbols: the other one's are "n".
+	depends on BR2_PACKAGE_THINGINO_JCT || BR2_PACKAGE_MBEDTLS_OPENIPC
+	select BR2_PACKAGE_MBEDTLS if BR2_PACKAGE_THINGINO_JCT
 	help
-	  BurbuMara: Frigate-native camera firmware on top of Thingino.
+	  BurbuMara: Frigate-native camera firmware on top of Thingino
+	  (Ingenic) or OpenIPC (HiSilicon).
 	  First-boot settings from burbumara.conf on the SD card, kernel
 	  options (zram), WiFi tuning and the BurbuMara defaults.
 	  https://github.com/Nebur692/burbumara

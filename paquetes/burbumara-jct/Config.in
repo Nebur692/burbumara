@@ -1,0 +1,8 @@
+config BR2_PACKAGE_BURBUMARA_JCT
+	bool "burbumara-jct"
+	help
+	  jct, the JSON configuration library and tool that prudynt and the
+	  BurbuMara scripts use (the same version as on the Thingino
+	  cameras). Installed as libjct only: OpenIPC keeps its own json-c.
+
+	  https://github.com/themactep/jct

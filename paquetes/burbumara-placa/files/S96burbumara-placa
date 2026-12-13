@@ -1,0 +1,36 @@
+#!/bin/sh
+# The board of a HiSilicon BurbuMara camera, once prudynt runs (S95prudynt):
+# the speaker amplifier on, and daynightd watching the light.
+#
+# daynightd reads the exposure prudynt's layer writes every second; while
+# prudynt is restarting it finds no reading and keeps the mode it had.
+#
+# BurbuMara (c) Nebur692 - GPL-2.0
+
+. /usr/lib/burbumara/placa.sh
+
+DAEMON=/usr/sbin/daynightd
+CONF=/etc/burbumara/daynight.json
+
+start() {
+	# standby (Home Assistant's "Camera" switch): no infrared, no day/night
+	[ -e /run/burbumara/standby ] && { echo "BurbuMara standby: not starting"; return 0; }
+	pin_set "$SPEAKER_PIN" "${SPEAKER_ON:-1}"
+	start-stop-daemon -t -K -q -x "$DAEMON" && return 0
+	echo "Starting daynightd"
+	start-stop-daemon -S -x "$DAEMON" -- -c "$CONF"
+}
+
+stop() {
+	echo "Stopping daynightd"
+	start-stop-daemon -K -q -x "$DAEMON"
+	pin_set "$SPEAKER_PIN" "$(pin_off "${SPEAKER_ON:-1}")"
+	return 0
+}
+
+case "$1" in
+	start) start ;;
+	stop) stop ;;
+	restart) stop; sleep 1; start ;;
+	*) echo "Usage: $0 {start|stop|restart}"; exit 1 ;;
+esac

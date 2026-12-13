@@ -1,0 +1,30 @@
+# Xiaomi Mi Home Security Camera 1080p (MJSXJ02HL, isa.camera.hlc6):
+# HiSilicon Hi3518EV300, SOI JX-F22/F23 sensor (OpenIPC finds which at boot),
+# Realtek RTL8189FS WiFi on SDIO, 64 MB of RAM, 16 MB NOR flash.
+# Applied over OpenIPC's hi3518ev300_lite board (capa/.../base).
+
+# 16 MB of flash, not the 8 of the generic board: room for the system.
+BR2_OPENIPC_FLASH_SIZE="16"
+
+# No Majestic (closed, with licences, telemetry and cloud services): the
+# streamer is our own, the same as on the Thingino cameras.
+# BR2_PACKAGE_MAJESTIC is not set
+# BR2_PACKAGE_MAJESTIC_WEBUI is not set
+
+# The camera's own WiFi chip; not the USB stick the generic board brings.
+BR2_PACKAGE_RTL8189FS_OPENIPC=y
+# BR2_PACKAGE_LINUX_FIRMWARE_OPENIPC is not set
+
+# No VPN on the camera (the same choice as the Thingino cameras).
+# BR2_PACKAGE_WIREGUARD_LINUX_COMPAT is not set
+# BR2_PACKAGE_WIREGUARD_TOOLS is not set
+
+BR2_PACKAGE_BURBUMARA=y
+
+# The streamer of the Thingino cameras, on the HiSilicon MPI.
+BR2_PACKAGE_BURBUMARA_IMP=y
+BR2_PACKAGE_BURBUMARA_JCT=y
+BR2_PACKAGE_BURBUMARA_PRUDYNT=y
+
+# Its pins, the speaker amplifier and day/night (Thingino's daynightd).
+BR2_PACKAGE_BURBUMARA_PLACA=y

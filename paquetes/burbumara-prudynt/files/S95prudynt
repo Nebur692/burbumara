@@ -1,0 +1,62 @@
+#!/bin/sh
+# prudynt on a HiSilicon BurbuMara camera, where OpenIPC would start majestic:
+# after the vendor modules (S70vendor), which also find the sensor.
+#
+# burbumara-imp needs the sensor's ini. OpenIPC keeps the detected sensor in
+# the U-Boot environment ("sensor", e.g. jxf23) and its profiles in
+# /etc/sensors; the profile is the one whose name starts with the sensor,
+# the same rule majestic follows. /etc/burbumara/sensor.ini, if present,
+# wins (a camera that needs a profile of its own).
+#
+# BurbuMara (c) Nebur692 - GPL-2.0
+
+DAEMON=/usr/bin/prudynt
+
+sensor_ini() {
+	[ -r /etc/burbumara/sensor.ini ] && { echo /etc/burbumara/sensor.ini; return; }
+	sensor=$(fw_printenv -n sensor 2>/dev/null)
+	[ -n "$sensor" ] || return 1
+	for f in /etc/sensors/"$sensor"*.ini; do
+		[ -r "$f" ] && { echo "$f"; return; }
+	done
+	return 1
+}
+
+# By executable, never by a pid file: a stale pid file would let a second
+# prudynt start and fight the first for the sensor.
+running() {
+	start-stop-daemon -t -K -q -x "$DAEMON"
+}
+
+start() {
+	# standby (Home Assistant's "Camera" switch) holds across a power cut
+	[ -e /run/burbumara/standby ] && { echo "BurbuMara standby: not starting"; return 0; }
+	running && return 0
+	ini=$(sensor_ini) || { logger -s -t prudynt "no sensor profile for '$(fw_printenv -n sensor 2>/dev/null)'"; return 1; }
+	echo "Starting prudynt ($ini)"
+	BURBUMARA_SENSOR_INI=$ini start-stop-daemon -S -b -x "$DAEMON" || return 1
+	# a new prudynt starts in colour: at night, tell it again
+	[ -x /usr/sbin/burbumara-daynight ] && /usr/sbin/burbumara-daynight resync >/dev/null 2>&1 &
+	return 0
+}
+
+stop() {
+	echo "Stopping prudynt"
+	start-stop-daemon -K -q -x "$DAEMON"
+	i=0
+	while running && [ $i -lt 50 ]; do
+		usleep 100000
+		i=$((i + 1))
+	done
+	running && start-stop-daemon -K -q -s KILL -x "$DAEMON"
+	# prudynt clears these only on a clean exit
+	rm -f /run/prudynt/mp4ctl-ch*.active
+	return 0
+}
+
+case "$1" in
+	start) start ;;
+	stop) stop ;;
+	restart) stop; sleep 1; start ;;
+	*) echo "Usage: $0 {start|stop|restart}"; exit 1 ;;
+esac

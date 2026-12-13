@@ -10,7 +10,7 @@ Built on top of [Thingino](https://github.com/themactep/thingino-firmware). Not 
 | Model | miot | Status |
 |---|---|---|
 | Mi Camera 2K (MJSXJ03HL) | `isa.camera.hlc7` | first target (microSD, no opening) |
-| Mi Home Security Camera 1080p (MJSXJ02HL) | `isa.camera.hlc6` | planned (USB + Reset button) |
+| Mi Home Security Camera 1080p (MJSXJ02HL) | `isa.camera.hlc6` | in development: OpenIPC + the same prudynt on a translation layer ([hardware](docs/hardware-mjsxj02hl.md)); install by USB + Reset button |
 
 - `herramientas/solo-copia/`: full flash backup from the microSD card, writing nothing to the camera. Keep that backup: it is the
   only way back to the stock firmware.
@@ -20,7 +20,8 @@ Built on top of [Thingino](https://github.com/themactep/thingino-firmware). Not 
 MQTT discovery: a *Camera* switch (standby: no video, no infrared, no microphone; it holds after a power cut), day/night,
 infrared LEDs, 180° rotation, mains frequency, main codec, detection stream size, microphone and speaker, a sound level
 sensor, the speaker (play a URL such as a TTS message, a chime, stop) with a *Speaking* sensor while it plays, restart,
-diagnostics, and a *Firmware* update entity, with a *Test versions* switch to also be offered the releases marked as a test.
+diagnostics (with a *microSD card* sensor), and a *Firmware* update entity, with a *Test versions* switch to also be offered
+the releases marked as a test. A camera that has them also gets the *Infrared brightness* (1-100 %) and the *Status LED*.
 
 **Updates.** The *Firmware* entity offers each new GitHub release. An update only rewrites the kernel and the system: the
 bootloader and the settings are never touched. Nothing is written until the release's signature, the camera model, the
@@ -42,7 +43,7 @@ Sin relación con Xiaomi.
 | Modelo | miot | Estado |
 |---|---|---|
 | Mi Camera 2K (MJSXJ03HL) | `isa.camera.hlc7` | primer objetivo (microSD, sin abrir) |
-| Mi Home Security Camera 1080p (MJSXJ02HL) | `isa.camera.hlc6` | previsto (USB + botón Reset) |
+| Mi Home Security Camera 1080p (MJSXJ02HL) | `isa.camera.hlc6` | en desarrollo: OpenIPC + el mismo prudynt sobre una capa de traducción ([hardware](docs/hardware-mjsxj02hl.md)); se instala por USB + botón Reset |
 
 - `herramientas/solo-copia/`: copia completa de la flash desde la microSD, sin escribir nada en la cámara. Guarda esa copia: es
   la única forma de volver al firmware original.
@@ -52,8 +53,9 @@ Sin relación con Xiaomi.
 descubrimiento MQTT: interruptor *Cámara* (reposo: sin vídeo, sin infrarrojos y sin micrófono; aguanta un corte de luz),
 día/noche, LED infrarrojos, giro de 180°, frecuencia de la red, códec principal, tamaño de la emisión de detección, micrófono y
 altavoz, un sensor de nivel de sonido, el altavoz (reproducir una URL, como un mensaje de voz, un timbre, parar) con un sensor
-*Hablando* mientras suena, reinicio, diagnóstico y una entidad de actualización *Firmware*, con un interruptor *Versiones de
-prueba* para que también ofrezca las publicaciones marcadas como de prueba.
+*Hablando* mientras suena, reinicio, diagnóstico (con un sensor *Tarjeta microSD*) y una entidad de actualización *Firmware*, con
+un interruptor *Versiones de prueba* para que también ofrezca las publicaciones marcadas como de prueba. Si la cámara las tiene, también aparecen la
+*Intensidad del infrarrojo* (1-100 %) y el *LED de estado*.
 
 **Actualizaciones.** La entidad *Firmware* ofrece cada publicación nueva de GitHub. Una actualización solo regraba el núcleo y
 el sistema: el cargador de arranque y los ajustes no se tocan nunca. No se escribe nada hasta comprobar la firma de la

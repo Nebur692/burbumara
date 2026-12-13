@@ -17,6 +17,11 @@ export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 REPO=$(cd "$(dirname "$0")" && pwd)
 CAMERA=${1:-xiaomi_mjsxj03hl_t31n_jxq03p_rtl8189ftv}
+[ -d "$REPO/capa/$CAMERA" ] || { echo "capa/$CAMERA: unknown camera" >&2; exit 1; }
+# The HiSilicon cameras are built on OpenIPC, not Thingino.
+if [ "$(cat "$REPO/capa/$CAMERA/plataforma" 2>/dev/null)" = openipc ]; then
+	exec "$REPO/compila-openipc.sh" "$CAMERA"
+fi
 WORK=${BURBUMARA_WORK:-$HOME/burbumara-work}
 THINGINO_URL=https://github.com/themactep/thingino-firmware.git
 THINGINO_REF=$(tr -d ' \n' <"$REPO/thingino.ref")

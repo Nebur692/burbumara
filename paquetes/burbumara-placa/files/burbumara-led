@@ -1,0 +1,33 @@
+#!/bin/sh
+# burbumara-led ok|fallo|apagado|refresh
+#
+# The status LED, for whoever knows how the camera is: the watchdog says
+# "ok" (video and WiFi up), "fallo" (one of them down) or "apagado"
+# (standby), and only when that changes; "refresh" shows the last state
+# again (burbumara-conf, when STATUS_LED changes).
+#
+# STATUS_LED in /etc/burbumara.conf: off (default: no light, as a camera
+# behind a window or in a bedroom needs) or on (LED_OK_PIN lit when all is
+# well, LED_FAIL_PIN when something is down, both off in standby).
+#
+# BurbuMara (c) Nebur692 - GPL-2.0
+
+. /usr/lib/burbumara/placa.sh
+
+LAST=/run/burbumara/led
+
+[ -n "$LED_OK_PIN$LED_FAIL_PIN" ] || exit 0
+
+case "$1" in
+	ok | fallo | apagado) mkdir -p "${LAST%/*}"; echo "$1" >"$LAST"; s=$1 ;;
+	refresh) s=$(cat "$LAST" 2>/dev/null) ;;
+	*) echo "Usage: $0 ok|fallo|apagado|refresh" >&2; exit 1 ;;
+esac
+
+on=${LED_ON:-1}; off=$(pin_off "$on")
+[ "$(sed -n 's/^STATUS_LED=//p' /etc/burbumara.conf 2>/dev/null | tail -n 1)" = on ] || s=apagado
+case "$s" in
+	ok) pin_set "$LED_FAIL_PIN" "$off"; pin_set "$LED_OK_PIN" "$on" ;;
+	fallo) pin_set "$LED_OK_PIN" "$off"; pin_set "$LED_FAIL_PIN" "$on" ;;
+	*) pin_set "$LED_OK_PIN" "$off"; pin_set "$LED_FAIL_PIN" "$off" ;;
+esac

@@ -1,0 +1,19 @@
+config BR2_PACKAGE_BURBUMARA_PLACA
+	bool "burbumara-placa"
+	depends on BR2_PACKAGE_BURBUMARA_PRUDYNT
+	select BR2_PACKAGE_BURBUMARA_JCT
+	help
+	  The board of a HiSilicon BurbuMara camera: its pins (from the
+	  camera's placa.conf), the speaker amplifier and day/night.
+
+	  Day/night is decided by daynightd, the daemon of the Thingino
+	  cameras, with the same BurbuMara patch they carry: it reads the
+	  exposure and the colour of the light that burbumara-imp writes
+	  to /run/burbumara/isp-m0 in the format of Ingenic's
+	  /proc/jz/isp/isp-m0, and runs burbumara-daynight, which moves
+	  the infrared filter and LEDs and asks prudynt for colour or
+	  black and white.
+
+	  Where the board has them: infrared LEDs on a PWM channel, with
+	  their brightness (burbumara-pwm, IR_LEVEL), and a status LED
+	  that the watchdog lights (burbumara-led, STATUS_LED).
