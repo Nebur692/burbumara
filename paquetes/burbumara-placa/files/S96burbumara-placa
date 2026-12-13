@@ -17,6 +17,10 @@ start() {
 	[ -e /run/burbumara/standby ] && { echo "BurbuMara standby: not starting"; return 0; }
 	pin_set "$SPEAKER_PIN" "${SPEAKER_ON:-1}"
 	start-stop-daemon -t -K -q -x "$DAEMON" && return 0
+	# the thresholds are the sensor's (placa.conf), not the Ingenic ones the
+	# settings file was born with: set on every start, so an update fixes them
+	[ -n "$EV_NIGHT_THRESHOLD" ] && jct "$CONF" set daynight.ev_night_threshold "$EV_NIGHT_THRESHOLD" >/dev/null 2>&1
+	[ -n "$EV_DAY_THRESHOLD" ] && jct "$CONF" set daynight.ev_day_threshold "$EV_DAY_THRESHOLD" >/dev/null 2>&1
 	echo "Starting daynightd"
 	start-stop-daemon -S -x "$DAEMON" -- -c "$CONF"
 }
