@@ -1,0 +1,25 @@
+BurbuMara: the GOP the configuration asks for.
+
+- Ingenic's libimp sets the GOP length to uGopLength * uMaxSameSenceCnt
+  (imp_encoder.h, IMP_Encoder_SetDefaultParam). prudynt passed 2, so every
+  stream got an I frame every twice its "gop": on the MJSXJ03HL (T31) a gop
+  of 15 at 15 fps gave one every 30 frames (2 s), and the sub stream's 5 at
+  5 fps one every 10.
+- With 1 the I frame comes every "gop" frames, as prudynt.json says: live
+  view starts and recordings can be cut every second, not every two.
+
+--- a/src/video/IMPEncoder.cpp	2026-12-13 17:57:23.163357527 +0100
++++ b/src/video/IMPEncoder.cpp	2026-12-13 17:57:23.168357466 +0100
+@@ -142,8 +142,11 @@
+                  "CAPPED_QUALITY on T31");
+   }
+ 
++  /* BurbuMara: uMaxSameSenceCnt 1. libimp makes the GOP length
++   * uGopLength * uMaxSameSenceCnt (imp_encoder.h), so 2 gave an I frame
++   * every 2 x gop frames: 30 for a gop of 15 on the MJSXJ03HL. */
+   IMP_Encoder_SetDefaultParam(&chnAttr, encoderProfile, rcMode, eff_width,
+-                              eff_height, stream->fps, 1, stream->gop, 2,
++                              eff_height, stream->fps, 1, stream->gop, 1,
+                               -1, stream->bitrate);
+ 
+   /* bitrate and max_bitrate are kbps: IMP_Encoder_SetDefaultParam() takes

@@ -381,16 +381,17 @@ int HI_MPI_VENC_CreateChn(int c, v4_venc_chn *a)
     v->w = a->attrib.pic.width;
     v->h = a->attrib.pic.height;
     if (a->attrib.maxPic.width != a->attrib.pic.width) BAD("VENC %d maxPic != pic", c);
+    unsigned gop = 0; /* frames from one I frame to the next */
     switch (a->rate.mode) {
-    case V4_VENC_RATEMODE_H264CBR: v->fps = a->rate.h264Cbr.dstFps; break;
-    case V4_VENC_RATEMODE_H264VBR: v->fps = a->rate.h264Vbr.dstFps; break;
-    case V4_VENC_RATEMODE_H264AVBR: v->fps = a->rate.h264Avbr.dstFps; break;
-    case V4_VENC_RATEMODE_H264QP: v->fps = a->rate.h264Qp.dstFps; break;
+    case V4_VENC_RATEMODE_H264CBR: v->fps = a->rate.h264Cbr.dstFps; gop = a->rate.h264Cbr.gop; break;
+    case V4_VENC_RATEMODE_H264VBR: v->fps = a->rate.h264Vbr.dstFps; gop = a->rate.h264Vbr.gop; break;
+    case V4_VENC_RATEMODE_H264AVBR: v->fps = a->rate.h264Avbr.dstFps; gop = a->rate.h264Avbr.gop; break;
+    case V4_VENC_RATEMODE_H264QP: v->fps = a->rate.h264Qp.dstFps; gop = a->rate.h264Qp.gop; break;
     case V4_VENC_RATEMODE_MJPGQP: v->fps = a->rate.mjpgQp.dstFps; break;
-    case V4_VENC_RATEMODE_H265CBR: v->fps = a->rate.h265Cbr.dstFps; break;
-    case V4_VENC_RATEMODE_H265VBR: v->fps = a->rate.h265Vbr.dstFps; break;
-    case V4_VENC_RATEMODE_H265AVBR: v->fps = a->rate.h265Avbr.dstFps; break;
-    case V4_VENC_RATEMODE_H265QP: v->fps = a->rate.h265Qp.dstFps; break;
+    case V4_VENC_RATEMODE_H265CBR: v->fps = a->rate.h265Cbr.dstFps; gop = a->rate.h265Cbr.gop; break;
+    case V4_VENC_RATEMODE_H265VBR: v->fps = a->rate.h265Vbr.dstFps; gop = a->rate.h265Vbr.gop; break;
+    case V4_VENC_RATEMODE_H265AVBR: v->fps = a->rate.h265Avbr.dstFps; gop = a->rate.h265Avbr.gop; break;
+    case V4_VENC_RATEMODE_H265QP: v->fps = a->rate.h265Qp.dstFps; gop = a->rate.h265Qp.gop; break;
     default: v->fps = 25; break;
     }
     if (v->codec == V4_VENC_CODEC_MJPG || v->codec == V4_VENC_CODEC_JPEG) v->src = &clips[2];
@@ -402,8 +403,8 @@ int HI_MPI_VENC_CreateChn(int c, v4_venc_chn *a)
     fcntl(v->fd[0], F_SETFL, O_NONBLOCK);
     v->created = 1;
     pthread_create(&v->tick, NULL, ticker, v);
-    say("VENC %d: codec %d %dx%d @ %d, rate mode %d, profile %u", c, v->codec,
-        v->w, v->h, v->fps, a->rate.mode, a->attrib.profile);
+    say("VENC %d: codec %d %dx%d @ %d, gop %u, rate mode %d, profile %u", c, v->codec,
+        v->w, v->h, v->fps, gop, a->rate.mode, a->attrib.profile);
     return 0;
 }
 

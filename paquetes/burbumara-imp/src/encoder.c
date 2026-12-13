@@ -134,6 +134,12 @@ static int venc_cfg(const enc_chn *c, int fs, bm_venc_cfg *v)
     v->fps = a->rcAttr.outFrmRate.frmRateNum / den;
     if (v->fps <= 0 || v->fps > fs_fps) v->fps = fs_fps;
     v->gop = a->gopAttr.uGopLength ? a->gopAttr.uGopLength : v->fps * 2;
+    /* As Ingenic's libimp does (imp_encoder.h, IMP_Encoder_SetDefaultParam:
+     * "GOPLength = uGopLength * uMaxSameSenceCnt"): an I frame every
+     * gop x count frames. Measured on the T31 of the MJSXJ03HL: gop 15 and
+     * count 2 give an I frame every 30. */
+    if (a->gopAttr.uMaxSameSenceCnt > 1)
+        v->gop *= a->gopAttr.uMaxSameSenceCnt;
 
     v->rc = rc->rcMode;
     switch (rc->rcMode) {

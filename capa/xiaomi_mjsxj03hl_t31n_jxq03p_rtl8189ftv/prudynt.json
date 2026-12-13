@@ -31,6 +31,7 @@
     "mode": "CAPPED_QUALITY",
     "bitrate": 1600,
     "max_bitrate": 3500,
+    "ip_delta": 0,
     "audio_enabled": true,
     "rtsp_endpoint": "ch0"
   },
@@ -44,6 +45,7 @@
     "mode": "CAPPED_QUALITY",
     "bitrate": 300,
     "max_bitrate": 450,
+    "ip_delta": 0,
     "qp_max": 40,
     "audio_enabled": false,
     "rtsp_endpoint": "ch1"

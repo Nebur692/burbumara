@@ -144,6 +144,17 @@ grep -q 'hevc,1920,1080' $OUT/ch0.probe || fail "ch0 no es H.265 1920x1080"
 grep -q 'h264,640,360' $OUT/ch1.probe || fail "ch1 no es H.264 640x360"
 grep -q 'opus' $OUT/ch0.probe || fail "ch0 sin audio Opus"
 
+# the GOP the encoder gets must be the one in prudynt.json: Ingenic's libimp
+# multiplies it by SetDefaultParam's uMaxSameSenceCnt (as burbumara-imp does),
+# and with prudynt's 2 a gop of 15 gave an I frame every 30 on the T31
+echo "== GOP (una imagen completa cada <gop> fotogramas)"
+for s in 0 1; do
+	want=$(jct prudynt.json get stream$s.gop 2>/dev/null)
+	got=$(sed -n "s/.*VENC $s: .*, gop \([0-9]*\),.*/\1/p" $OUT/prudynt.log | head -1)
+	echo "ch$s: gop en prudynt.json ${want:-?}, el codificador recibe ${got:-?}"
+	[ -n "$want" ] && [ "$got" = "$want" ] || fail "ch$s recibe gop ${got:-?} y prudynt.json pide ${want:-?}"
+done
+
 echo "== medidor de luz (lo que lee daynightd)"
 # daynightd's thresholds: night above 550000, day below 350000 (log2 of the
 # exposure, x65536). The fake ISP answers a bright or a dark scene.
