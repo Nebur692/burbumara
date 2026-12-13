@@ -1,0 +1,23 @@
+BurbuMara: the jxf22 sensor (SOI F22) on a 24 MHz clock.
+
+- sys_config gives every sensor it does not list the 27 MHz clock. The
+  jxf22 library's register tables are for 24 MHz, so the sensor ran 1.125x
+  fast: on the Xiaomi MJSXJ02HL (Hi3518EV300) 16.9 fps when asked for 15,
+  and the streams came out at 16.2 and 5.6 fps instead of 15 and 5.
+- Measured on the camera: with the clock register at 24 MHz the sensor
+  gives exactly 15 fps, and the streams 15 and 5 with an even GOP.
+
+--- a/kernel/sys_config/sys_config.c	2026-12-13 21:53:47.002332224 +0100
++++ b/kernel/sys_config/sys_config.c	2026-12-13 21:53:55.863232149 +0100
+@@ -124,6 +124,11 @@
+ 	} else if ((strncmp("sc4236", name, len) == 0) ||
+ 		   (strncmp("soi_f37", name, len) == 0) ||
+ 		   (strncmp("jxf37", name, len) == 0) ||
++		   /* BurbuMara: the jxf22 library's timings are for a 24 MHz input.
++		    * At the 27 MHz default it ran 1.125x fast: 16.9 fps at fps 15
++		    * on the Xiaomi MJSXJ02HL, which VENC then dropped unevenly. */
++		   (strncmp("soi_f22", name, len) == 0) ||
++		   (strncmp("jxf22", name, len) == 0) ||
+ 		   (strncmp("sp2308", name, len) == 0) ||
+ 		   (strncmp("os05a", name, len) == 0)) {
+ 		clock = 0x3;

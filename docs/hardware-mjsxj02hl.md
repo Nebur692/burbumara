@@ -102,6 +102,7 @@ below has been run on the camera yet unless it says so.
 | Speaker amplifier | GPIO 55, output, 1 at boot | the same |
 | Unknown | GPIO 16, output, 0 at boot | not used |
 | Memory | 45 MB for Linux, **19 MB of MMZ**; the sensor runs 1080p at 20 fps | 35 MB / 29 MB, 19.3 MB of it used; 1080p at 15 fps |
+| Sensor clock | not checked | 24 MHz: OpenIPC gives sensors it does not list 27 MHz, and the F22 then ran 1.125x fast (16.9 fps at 15); fixed by `parches-openipc/hisilicon-opensdk` |
 | Image tuning | HiSilicon `scene_auto` (`libsceneauto.so`) with `config_product_scene_1080p20_linear.ini` (day) and `..._linear_ir.ini` (infrared): AE, AWB, CCM, gamma, sharpening, noise reduction per ISO, DRC, dehaze, LDCI | the same library and files, copied to the camera from its own flash copy (`herramientas/escena-mjsxj02hl.sh`, never in the image), with dynamic fps and bitrate off for Frigate; without them, OpenIPC's sensor profile |
 | Day/night | the same `photo_sensitive_*` algorithm as on the hlc7 cameras: day to night when the exposure stays above 10 000 000 and stable (ratio 0.87 to 1.13); night to day by exposure (1 500 000 / 2 000 000) and by the colour of the scene (rgain/bgain checks around 148-155 and 185-191) | daynightd |
 
@@ -237,6 +238,7 @@ cámara. Nada de esto se ha probado aún en la cámara salvo que se diga.
 | Amplificador del altavoz | GPIO 55, salida, a 1 al arrancar | igual |
 | Desconocido | GPIO 16, salida, a 0 al arrancar | sin usar |
 | Memoria | 45 MB para Linux y **19 MB de MMZ**; el sensor va a 1080p y 20 fps | 35 MB / 29 MB, de ellos 19,3 MB en uso; 1080p a 15 fps |
+| Reloj del sensor | sin comprobar | 24 MHz: OpenIPC da 27 MHz a los sensores que no tiene en su lista, y el F22 iba 1,125 veces más rápido (16,9 fps pidiendo 15); lo arregla `parches-openipc/hisilicon-opensdk` |
 | Ajuste de imagen | `scene_auto` de HiSilicon (`libsceneauto.so`) con `config_product_scene_1080p20_linear.ini` (día) y `..._linear_ir.ini` (infrarrojo): AE, AWB, CCM, gamma, nitidez, ruido por ISO, DRC, antiniebla, LDCI | la misma biblioteca y ficheros, copiados a la cámara desde su propia copia de la flash (`herramientas/escena-mjsxj02hl.sh`, nunca en la imagen), con los fps y la tasa dinámicos apagados por Frigate; sin ellos, el perfil del sensor de OpenIPC |
 | Día/noche | el mismo algoritmo `photo_sensitive_*` que en las hlc7: de día a noche cuando la exposición pasa de 10 000 000 y se mantiene estable (proporción de 0,87 a 1,13); de noche a día por exposición (1 500 000 / 2 000 000) y por el color de la escena (rgain/bgain hacia 148-155 y 185-191) | daynightd |
 
