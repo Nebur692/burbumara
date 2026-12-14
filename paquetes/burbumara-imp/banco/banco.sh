@@ -95,7 +95,7 @@ cp $OUT/prudynt.json $OUT/prudynt.rack.json
 
 cd $OUT
 export LD_LIBRARY_PATH=$LIB BURBUMARA_SENSOR_INI=$DATA/sensor.ini BANCO_DATA=$DATA BANCO_OUT=$OUT \
-	BURBUMARA_IMP_DEBUG=1
+	BURBUMARA_IMP_DEBUG=1 BURBUMARA_MIC_INPUT=in0 BURBUMARA_MIC_BOOST=1
 RTSP=rtsp://banco:banco@127.0.0.1:554
 
 # arranca <log>: prudynt with ./prudynt.json, as on the camera
@@ -135,14 +135,54 @@ for ch in ch0 ch1; do
 	timeout 30 ffmpeg -loglevel error -rtsp_transport tcp -i "$RTSP/$ch" -map 0:v -map 0:a? -t 6 -c copy -y $OUT/$ch.mkv 2>$OUT/$ch.err
 	frames=$(ffprobe -v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames \
 		-of csv=p=0 $OUT/$ch.mkv 2>/dev/null)
-	dec=$(ffmpeg -v error -i $OUT/$ch.mkv -f null - 2>&1 | wc -l)
+	ffmpeg -v error -i $OUT/$ch.mkv -f null - >$OUT/$ch.dec 2>&1
+	dec=$(wc -l <$OUT/$ch.dec)
 	echo "$ch: $frames fotogramas en 6 s, $dec errores al decodificar"
 	[ "${frames:-0}" -gt 0 ] || fail "$ch sin vídeo"
-	[ "$dec" -eq 0 ] || fail "$ch con errores al decodificar"
+	[ "$dec" -eq 0 ] || { head -5 $OUT/$ch.dec; fail "$ch con errores al decodificar"; }
 done
 grep -q 'hevc,1920,1080' $OUT/ch0.probe || fail "ch0 no es H.265 1920x1080"
 grep -q 'h264,640,360' $OUT/ch1.probe || fail "ch1 no es H.264 640x360"
 grep -q 'opus' $OUT/ch0.probe || fail "ch0 sin audio Opus"
+
+# the microphone chain (our 0109): fakempi plays a room with a distant voice,
+# a shout, rumble and hiss; /ch0 must carry the voice near -25 dBFS (also
+# right after the shout), no rumble, no clipping, and
+# pauses under -54 dBFS (Frigate's min_volume is 100, about -50)
+echo "== cadena del micro (paso alto y control de nivel propios)"
+micro() {
+	timeout 60 ffmpeg -loglevel error -rtsp_transport tcp -i "$RTSP/ch0" -map 0:a -t 40 \
+		-ar 16000 -ac 1 -f s16le -y $OUT/$1 2>$OUT/$1.err
+	python3 /imp/banco/micro.py $OUT/$1
+}
+micro micro.raw || fail "la cadena del micro no deja la voz, el retumbe o el silencio como debe"
+
+# the codec's analogue path (burbumara-imp, hisi.c): the board's input and
+# boost (BURBUMARA_MIC_INPUT/BOOST, from placa.conf; here in0 and on), the
+# ADC's high-pass, and prudynt's mic_gain as Ingenic's dB (-18 + 1.5 x gain)
+# to the codec's 2 dB steps: at start, and live at the top and the bottom
+echo "== códec del micro (entrada, refuerzo, paso alto y ganancia)"
+ac() { grep -c "^ACODEC $1 $2\$" $OUT/acodec.log 2>/dev/null; }
+g=$(sed -n "s/.*IMP_AI_SetGain([0-9]*, 0, \([0-9]*\)).*/\1/p" $OUT/prudynt.log | head -1)
+# in tenths of a dB, in the shell (busybox awk left the nested ?: empty)
+want=
+if [ -n "$g" ]; then
+	d=$((15 * g - 180))
+	if [ $d -le -10 ]; then want=16; elif [ $d -ge 300 ]; then want=15; else want=$(((d + 10) / 20)); fi
+fi
+echo "mic_gain ${g:-?} -> código ${want:-?}; $(tr '\n' ' ' <$OUT/acodec.log 2>/dev/null)"
+[ "$(ac 6 0)" -ge 1 ] || fail "el códec no recibe la entrada del micro de la placa (in0)"
+[ "$(ac 20 1)" -ge 1 ] && [ "$(ac 21 1)" -ge 1 ] || fail "el códec no recibe el refuerzo de la placa"
+[ "$(ac 35 1)" -ge 1 ] || fail "el códec no enciende su paso alto"
+[ -n "$want" ] && [ "$(ac 10 $want)" -ge 1 ] && [ "$(ac 11 $want)" -ge 1 ] || fail "el códec no recibe la ganancia de prudynt (${g:-?})"
+for v in 31:14 0:16; do
+	prudyntctl json "{\"audio\":{\"mic_gain\":${v%:*}}}" >/dev/null
+	sleep 1
+	[ "$(tail -2 $OUT/acodec.log | grep -c "^ACODEC 1[01] ${v#*:}\$")" = 2 ] ||
+		fail "mic_gain ${v%:*} en caliente no deja el código ${v#*:} en el códec"
+done
+echo "en caliente: $(tail -4 $OUT/acodec.log | tr '\n' ' ')"
+prudyntctl json "{\"audio\":{\"mic_gain\":${g:-25}}}" >/dev/null
 
 # the GOP the encoder gets must be the one in prudynt.json: Ingenic's libimp
 # multiplies it by SetDefaultParam's uMaxSameSenceCnt (as burbumara-imp does),
@@ -324,6 +364,16 @@ graba ch0 $OUT/despues264.mkv 2
 l=$(relieve $OUT/despues264.mkv)
 echo "después de la privacidad: relieve ${l:-?}"
 [ "${l:-0}" -gt 50 ] || fail "al quitar la privacidad no vuelve la imagen"
+para
+
+
+# the same measure without the chain must fail: it proves it measures it
+echo "== cadena del micro apagada (la medida tiene que verlo)"
+cp prudynt.rack.json prudynt.json
+jct prudynt.json set audio.mic_high_pass_filter false >/dev/null
+jct prudynt.json set audio.mic_agc_enabled false >/dev/null
+arranca prudynt-sin-micro.log
+micro micro-sin.raw && fail "sin paso alto ni control de nivel la medida del micro sigue en verde"
 para
 
 if [ -z "$FAIL" ]; then echo "BANCO OK"; else echo "BANCO MAL:$FAIL"; fi

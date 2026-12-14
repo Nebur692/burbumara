@@ -59,7 +59,8 @@ been checked yet.
 | Mirror and flip, day/night picture (black and white), sensor frame rate | done |
 | Light reading for day/night | done: the exposure (time x gains) and the white balance gains written every second to `/run/burbumara/isp-m0` in the format of Ingenic's `/proc/jz/isp/isp-m0`, so Thingino's daynightd runs with the same BurbuMara patch as on the Thingino cameras (`paquetes/burbumara-placa`) |
 | Brightness, contrast, saturation, hue (ISP CSC) | written, to check on the camera |
-| Echo cancellation, noise reduction, automatic gain (VQE) | not yet: the camera runs without them |
+| High-pass filter and automatic gain | done, our own in prudynt (patch 0109), the same on both cameras: a 100 Hz fourth-order high-pass and a level control that lifts sound to about -25 dBFS and keeps the quiet under -56 dBFS |
+| Echo cancellation and noise reduction (VQE) | not yet: the camera runs without them |
 | Burned-in text and privacy masks (OSD) | not drawn. prudynt's privacy mode still works on H.264 streams (it sends a flat grey frame it builds itself); with the main stream in H.265, as configured, prudynt refuses it and leaves the picture as it is, as on the Mi 2K |
 | Motion detection (IVS) | not yet: off in this camera's settings |
 | Other image tuning (exposure, white balance, sharpness, noise filters) | not yet: the sensor profile's values apply |
@@ -98,6 +99,7 @@ below has been run on the camera yet unless it says so.
 | Infrared LEDs | PWM channel 3 at 1 kHz (period 1 000 000 ns); the duty is stepped by ±200, ±1000 and +10 000 ns at night so that close objects do not burn out. GPIO 54 is not in the stock GPIO table, so the pin is muxed to PWM3 | PWM3 at 1 kHz: the pad muxed to it (iocfg 0x112C006C, function 2, as Xiaomi's U-Boot sets it), the brightness from Home Assistant (*Infrared brightness*, 1-100 %); GPIO 54 is set as well |
 | Status LEDs | GPIO 52 and 53, each on while its colour is wanted | *Status LED* in Home Assistant, off by default: blue while video and WiFi are up, orange when one is down |
 | microSD card detect | GPIO 9, input | the kernel's own card detection (`mmcblk0`): the *microSD card* sensor |
+| Microphone path | the SoC's inner codec (ACODEC), input 1 (found by reading aloud by the camera: the voice only there; input 0 and the differential one carry hiss) | set up when the microphone opens: the board's input and boost (`placa.conf` `MIC_INPUT`, `MIC_BOOST`), the codec's own high-pass, and prudynt's *mic_gain* in the codec's 2 dB steps (0-30 dB). Before 0.1.16 nothing set it: the reset state (input 1, 6 dB) recorded a voice in the room at about -67 dBFS |
 | Reset button | GPIO 0, input | U-Boot only |
 | Speaker amplifier | GPIO 55, output, 1 at boot | the same |
 | Unknown | GPIO 16, output, 0 at boot | not used |
@@ -194,7 +196,8 @@ LED en su orden, la imagen a blanco y negro y vuelta). En la cámara de verdad a
 | Espejo y volteo, imagen de día/noche (blanco y negro), fotogramas del sensor | hecho |
 | Lectura de luz para el día/noche | hecho: la exposición (tiempo × ganancias) y las ganancias del balance de blancos se escriben cada segundo en `/run/burbumara/isp-m0` con el formato del `/proc/jz/isp/isp-m0` de Ingenic, así el daynightd de Thingino funciona con el mismo parche de BurbuMara que en las cámaras Thingino (`paquetes/burbumara-placa`) |
 | Brillo, contraste, saturación, matiz (CSC del ISP) | escrito, falta comprobarlo en la cámara |
-| Cancelación de eco, reducción de ruido, ganancia automática (VQE) | aún no: la cámara funciona sin ellos |
+| Paso alto y ganancia automática | hecho, propios en prudynt (parche 0109), iguales en las dos cámaras: un paso alto de cuarto orden a 100 Hz y un control de nivel que sube el sonido a unos -25 dBFS y deja el silencio por debajo de -56 dBFS |
+| Cancelación de eco y reducción de ruido (VQE) | aún no: la cámara funciona sin ellos |
 | Texto grabado y máscaras (OSD) | no se dibujan. La privacidad de prudynt funciona igual en las emisiones H.264 (manda un fotograma gris y plano que fabrica él); con la principal en H.265, como está configurada, prudynt la rechaza y deja la imagen como está, igual que en la Mi 2K |
 | Detección de movimiento (IVS) | aún no: apagada en los ajustes de esta cámara |
 | El resto del ajuste de imagen (exposición, balance de blancos, nitidez, filtros de ruido) | aún no: mandan los valores del perfil del sensor |
@@ -234,6 +237,7 @@ cámara. Nada de esto se ha probado aún en la cámara salvo que se diga.
 | LED infrarrojos | canal 3 de PWM a 1 kHz (periodo 1 000 000 ns); de noche el ciclo sube y baja en pasos de ±200, ±1000 y +10 000 ns para no quemar lo que está cerca. El GPIO 54 no está en la tabla de GPIO original: el pin trabaja como PWM3 | PWM3 a 1 kHz: el pin trabaja como PWM (iocfg 0x112C006C, función 2, como lo deja el U-Boot de Xiaomi) y la intensidad sale de Home Assistant (*Intensidad del infrarrojo*, 1-100 %); el GPIO 54 se pone también |
 | LED de estado | GPIO 52 y 53, cada uno encendido mientras se quiere su color | *LED de estado* en Home Assistant, apagado de serie: azul mientras van el vídeo y la WiFi, naranja si falla uno |
 | Detección de la microSD | GPIO 9, entrada | la detección de tarjeta del propio núcleo (`mmcblk0`): el sensor *Tarjeta microSD* |
+| Camino del micrófono | el códec interno del SoC (ACODEC), entrada 1 (hallada leyendo en voz alta junto a la cámara: la voz solo está ahí; la 0 y la diferencial solo traen siseo) | se configura al abrir el micro: la entrada y el refuerzo de la placa (`placa.conf` `MIC_INPUT`, `MIC_BOOST`), el paso alto del propio códec y el *mic_gain* de prudynt en los pasos de 2 dB del códec (0-30 dB). Antes de la 0.1.16 nadie lo configuraba: el estado de arranque (entrada 1, 6 dB) grababa una voz en la habitación a unos -67 dBFS |
 | Botón de reinicio | GPIO 0, entrada | solo U-Boot |
 | Amplificador del altavoz | GPIO 55, salida, a 1 al arrancar | igual |
 | Desconocido | GPIO 16, salida, a 0 al arrancar | sin usar |

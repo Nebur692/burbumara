@@ -1,0 +1,230 @@
+BurbuMara: our own microphone chain, the same on every platform.
+
+- A fourth-order Butterworth high-pass at 100 Hz (mic_high_pass_filter).
+  libimp's filter left the T31 microphone silent after a cold start, and
+  the HiSilicon layer has none. Both cameras were dominated below 100 Hz by
+  rumble and by the supply step that follows every key frame.
+- A level control (mic_agc_enabled, mic_agc_target_level_dbfs,
+  mic_agc_compression_gain_db) instead of libimp's: it lifts sound toward
+  the target (10 -> -25 dBFS RMS) and never lifts the noise floor above
+  -56 dBFS, under Frigate's min_volume, so silence is not classified.
+  A short bang or shout only meets the peak cap (-3 dBFS): the gain drops
+  only for loud that lasts half a second, so a distant voice keeps it.
+- Opus in AUDIO mode instead of RESTRICTED_LOWDELAY (CELT only).
+--- a/src/audio/IMPAudio.cpp
++++ b/src/audio/IMPAudio.cpp
+@@ -251,29 +251,12 @@
+     enabledNs = true;
+   }
+ 
+-  if (cfg->audio.input_high_pass_filter) {
+-    ret = IMP_AI_EnableHpf(&ioattr);
+-    LOG_DEBUG_OR_ERROR(ret, "IMP_AI_EnableHpf(&ioattr)");
+-    enabledHpf = true;
+-  }
++  // BurbuMara: the high-pass filter is our own, in AudioWorker, on every
++  // platform. libimp's one left the T31 microphone silent after a cold start
++  // and the HiSilicon layer has none.
+ 
+-  if (cfg->audio.input_agc_enabled && hal::caps().has_audio_agc) {
+-    IMPAudioAgcConfig agcConfig = {
+-        /**< Gain level, with a range of [0, 31]. This represents the target
+-        volume level, measured in dB (decibels), and is a negative value. The
+-        smaller the value, the higher the volume. */
+-        .TargetLevelDbfs = cfg->audio.input_agc_target_level_dbfs,
+-        /**< Sets the maximum gain value, with a range of [0, 90]. 0 means no
+-        gain, and the larger the value, the higher the gain. */
+-        .CompressionGaindB = cfg->audio.input_agc_compression_gain_db,
+-    };
+-    /* Enable automatic gain control on platforms that advertise it. */
+-    ret = IMP_AI_EnableAgc(&ioattr, agcConfig);
+-    LOG_DEBUG_OR_ERROR(ret, "IMP_AI_EnableAgc({"
+-                                << agcConfig.TargetLevelDbfs << ", "
+-                                << agcConfig.CompressionGaindB << "})");
+-    enabledAgc = true;
+-  }
++  // BurbuMara: the level control is our own, in AudioWorker, on every
++  // platform, so both cameras sound alike: the HiSilicon layer has none.
+ #if defined(PLATFORM_T21) || defined(PLATFORM_T31) || defined(PLATFORM_C100)
+   if (cfg->audio.input_alc_gain > 0 && hal::caps().has_audio_alc) {
+     ret = IMP_AI_SetAlcGain(devId, inChn, cfg->audio.input_alc_gain);
+--- a/src/audio/AudioWorker.cpp
++++ b/src/audio/AudioWorker.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include <algorithm>
+ #include <cerrno>
++#include <cmath>
+ #include <chrono>
+ #include <cstring>
+ #include <fcntl.h>
+@@ -384,7 +385,126 @@
+   burbu_talk::mic_cdb.store(old <= -10000 ? c : old + (c - old) / 8, std::memory_order_relaxed);
+ }
+ 
++/* BurbuMara: fourth-order Butterworth high-pass at 100 Hz (two biquads,
++   24 dB an octave). Both microphones are dominated below 100 Hz by rumble
++   and by the supply step that follows every key frame; voice and Frigate's
++   audio classes sit above it. A second order left a strong rumble near the
++   level of a distant voice, and the level control then took it for the
++   room and would not lift the voice (bench, 14-12-2026). */
++void AudioWorker::burbu_high_pass(IMPAudioFrame &frame) {
++  int rate = global_audio[encChn]->imp_audio->sample_rate;
++  if (!cfg->audio.input_high_pass_filter || frame.bitwidth != 16 ||
++      frame.soundmode != AUDIO_SOUND_MODE_MONO || rate <= 0) {
++    hp_rate = 0;
++    return;
++  }
++  if (hp_rate != rate) {
++    // the Q of each section of a fourth-order Butterworth
++    static const double qs[2] = {0.54119610, 1.30656296};
++    const double f0 = 100.0;
++    double w = 2 * M_PI * f0 / rate, c = std::cos(w);
++    for (int k = 0; k < 2; k++) {
++      double al = std::sin(w) / (2 * qs[k]), a0 = 1 + al;
++      HpSection &h = hp[k];
++      h.b0 = (float)((1 + c) / 2 / a0);
++      h.b1 = (float)(-(1 + c) / a0);
++      h.b2 = h.b0;
++      h.a1 = (float)(-2 * c / a0);
++      h.a2 = (float)((1 - al) / a0);
++      h.x1 = h.x2 = h.y1 = h.y2 = 0;
++    }
++    hp_rate = rate;
++  }
++  int16_t *s = reinterpret_cast<int16_t *>(frame.virAddr);
++  size_t n = frame.len / sizeof(int16_t);
++  for (size_t i = 0; i < n; i++) {
++    float v = s[i];
++    for (HpSection &h : hp) {
++      float y = h.b0 * v + h.b1 * h.x1 + h.b2 * h.x2 - h.a1 * h.y1 - h.a2 * h.y2;
++      h.x2 = h.x1; h.x1 = v;
++      h.y2 = h.y1; h.y1 = y;
++      v = y;
++    }
++    s[i] = (int16_t)(v > 32767.f ? 32767 : v < -32768.f ? -32768 : (int)std::lrintf(v));
++  }
++}
++
++/* BurbuMara: our own level control, the same on every platform (the
++   HiSilicon layer has none and libimp's is a black box). Per 40 ms
++   frame: a noise floor that falls fast and rises 0.5 dB/s; frames 8 dB above
++   it are sound, and the gain moves toward the target for them: up 3 dB/s,
++   down fast once loud has lasted half a second (shorter peaks only meet the
++   peak cap). The gain never lifts the floor above -56 dBFS, so silence stays
++   under Frigate's min_volume (100, -50 dBFS) and is not classified; it is
++   capped per frame so the peak stays under -3 dBFS (Opus overshoots a
++   clipped wave when it rebuilds it: -1 still reached 0 on the bench). The
++   gain goes up ramped across the frame and down at once.
++   mic_agc_target_level_dbfs: 10 -> -25 dBFS RMS for sound (voice at 2-3 m).
++   mic_agc_compression_gain_db: the most it lifts (0: only the peak cap). */
++void AudioWorker::burbu_level(IMPAudioFrame &frame) {
++  if (!cfg->audio.input_agc_enabled || frame.bitwidth != 16 ||
++      frame.soundmode != AUDIO_SOUND_MODE_MONO) {
++    lv_on = false;
++    return;
++  }
++  int16_t *s = reinterpret_cast<int16_t *>(frame.virAddr);
++  size_t n = frame.len / sizeof(int16_t);
++  if (n == 0)
++    return;
++  double sum = 0;
++  int peak = 0;
++  for (size_t i = 0; i < n; i++) {
++    sum += (double)s[i] * s[i];
++    int a = s[i] < 0 ? -s[i] : s[i];
++    if (a > peak) peak = a;
++  }
++  float lvl = 10.f * std::log10((float)(sum / n) / (32768.f * 32768.f) + 1e-12f);
++  float pk = 20.f * std::log10(peak / 32768.f + 1e-9f);
++  if (!lv_on) {
++    lv_on = true;
++    lv_floor = lvl;
++    lv_gain = 0;
++    lv_applied = 1.f;
++  }
++  if (lvl < lv_floor)
++    lv_floor += (lvl - lv_floor) * 0.3f;
++  else
++    lv_floor += 0.02f;
++  float target = -(float)cfg->audio.input_agc_target_level_dbfs - 15.f;
++  float most = (float)cfg->audio.input_agc_compression_gain_db;
++  float want = lv_gain;
++  if (lvl > lv_floor + 8.f)
++    want = std::min(std::max(target - lvl, 0.f), most);
++  want = std::min(want, std::max(-56.f - lv_floor, 0.f));
++  // Down only for loud that lasts (12 frames, about half a second): a bang
++  // or a shout is left to the peak cap below, so the gain a distant voice
++  // needs is still there after it.
++  if (want < lv_gain - 1.f)
++    lv_loud++;
++  else
++    lv_loud = 0;
++  if (want < lv_gain) {
++    if (lv_loud >= 12 || lvl <= lv_floor + 8.f)
++      lv_gain = std::max(want, lv_gain - 1.5f);
++  } else {
++    lv_gain = std::min(want, lv_gain + 0.12f);
++  }
++  float g = std::min(lv_gain, -3.f - pk);
++  float to = std::pow(10.f, g / 20.f), from = lv_applied;
++  // Up ramped across the frame, so it never clicks; down at once, from its
++  // first sample: a loud start on the old gain clipped (bench, a shout on a
++  // frame edge), and a step down before a loud sound is not heard.
++  for (size_t i = 0; i < n; i++) {
++    float k = to < from ? to : from + (to - from) * (float)(i + 1) / (float)n;
++    float y = s[i] * k;
++    s[i] = (int16_t)(y > 32767.f ? 32767 : y < -32768.f ? -32768 : (int)std::lrintf(y));
++  }
++  lv_applied = to;
++}
++
+ void AudioWorker::process_frame(IMPAudioFrame &frame) {
++  burbu_high_pass(frame);
++  burbu_level(frame);
+   burbu_talk_frame(frame);
+   if (global_audio[encChn]->imp_audio->outChnCnt == 2 &&
+       frame.soundmode == AUDIO_SOUND_MODE_MONO) {
+--- a/src/audio/AudioWorker.hpp
++++ b/src/audio/AudioWorker.hpp
+@@ -21,6 +21,8 @@
+   void process_frame(IMPAudioFrame &frame);
+   void burbu_talk_aec();
+   void burbu_talk_frame(IMPAudioFrame &frame);
++  void burbu_high_pass(IMPAudioFrame &frame);
++  void burbu_level(IMPAudioFrame &frame);
+   void publishTapFrame(const IMPAudioFrame &frame);
+ 
+   int encChn;
+@@ -29,6 +31,17 @@
+   int mp4_audio_sample_rate = 0;
+   std::unique_ptr<AudioTap> tap;
+   std::vector<uint8_t> directEncBuf;
++  // High-pass (BurbuMara): two biquad sections for hp_rate, with their state.
++  struct HpSection {
++    float b0 = 0, b1 = 0, b2 = 0, a1 = 0, a2 = 0;
++    float x1 = 0, x2 = 0, y1 = 0, y2 = 0;
++  };
++  int hp_rate = 0;
++  HpSection hp[2];
++  // Level control (BurbuMara): noise floor, gain in dB, gain last applied.
++  bool lv_on = false;
++  int lv_loud = 0;
++  float lv_floor = 0, lv_gain = 0, lv_applied = 1.f;
+ };
+ 
+ #endif // AUDIO_WORKER_HPP
+--- a/src/audio/codec/Opus.cpp
++++ b/src/audio/codec/Opus.cpp
+@@ -16,7 +16,10 @@
+   int opusError;
+ 
+   encoder = opus_encoder_create(
+-      sampleRate, numChn, OPUS_APPLICATION_RESTRICTED_LOWDELAY, &opusError);
++      // BurbuMara: AUDIO, not RESTRICTED_LOWDELAY: the latter is CELT only,
++      // which smears voice at these rates; the 4 ms more of look-ahead is
++      // nothing next to a 40 ms frame.
++      sampleRate, numChn, OPUS_APPLICATION_AUDIO, &opusError);
+   if (opusError != OPUS_OK) {
+     LOG_ERROR("Failed to create Opus encoder: " << opus_strerror(opusError));
+     return -1;

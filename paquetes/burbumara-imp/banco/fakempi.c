@@ -607,8 +607,21 @@ int HI_MPI_AI_GetFrame(int d, int c, v4_aud_frm *f, v4_aud_efrm *e, int ms)
         usleep(ai_next - t);
     }
     ai_next += frame_us;
-    for (unsigned i = 0; i < n; i++, ai_phase++)
-        ai_buf[i] = (int16_t)(8000 * sin(2 * M_PI * 1000.0 * ai_phase / ai_cfg.rate));
+    /* A room as the cameras hear it, in cycles of 8 s: 2 s of "voice" (1 kHz,
+       -44 dBFS RMS, a distant speaker), 2 s without, half a second of a shout
+       (500 Hz, -11 dBFS RMS) and 3.5 s without; always a 20 Hz rumble
+       (-33 dBFS RMS) on a DC offset, and a faint hiss (about -75 dBFS). The
+       microphone chain must lift the voice, cap the shout without losing the
+       voice's gain, drop the rumble and leave the quiet quiet (banco.sh,
+       "cadena del micro"). */
+    static uint32_t lcg = 1;
+    for (unsigned i = 0; i < n; i++, ai_phase++) {
+        double t = (double)ai_phase / ai_cfg.rate, c = fmod(t, 8.0);
+        double v = c < 2.0 ? 300 * sin(2 * M_PI * 1000.0 * t)
+                 : c >= 4.0 && c < 4.5 ? 12000 * sin(2 * M_PI * 500.0 * t) : 0;
+        lcg = lcg * 1664525u + 1013904223u;
+        ai_buf[i] = (int16_t)(v + 1000 * sin(2 * M_PI * 20.0 * t) + 200 + (int)(lcg >> 24) % 21 - 10);
+    }
     memset(f, 0, sizeof(*f));
     f->bit = V4_AUD_BIT_16;
     f->addr[0] = (char *)ai_buf;

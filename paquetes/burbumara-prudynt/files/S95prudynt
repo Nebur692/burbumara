@@ -22,6 +22,14 @@ sensor_ini() {
 	return 1
 }
 
+# The microphone's input and boost on the board (placa.conf: MIC_INPUT,
+# MIC_BOOST), for burbumara-imp's codec set-up; empty, the codec's own.
+mic_env() {
+	MIC_INPUT= MIC_BOOST=
+	[ -r /etc/burbumara/placa.conf ] && . /etc/burbumara/placa.conf
+	echo "BURBUMARA_MIC_INPUT=$MIC_INPUT BURBUMARA_MIC_BOOST=$MIC_BOOST"
+}
+
 # By executable, never by a pid file: a stale pid file would let a second
 # prudynt start and fight the first for the sensor.
 running() {
@@ -34,7 +42,7 @@ start() {
 	running && return 0
 	ini=$(sensor_ini) || { logger -s -t prudynt "no sensor profile for '$(fw_printenv -n sensor 2>/dev/null)'"; return 1; }
 	echo "Starting prudynt ($ini)"
-	BURBUMARA_SENSOR_INI=$ini start-stop-daemon -S -b -x "$DAEMON" || return 1
+	env $(mic_env) BURBUMARA_SENSOR_INI=$ini start-stop-daemon -S -b -x "$DAEMON" || return 1
 	# a new prudynt starts in colour: at night, tell it again
 	[ -x /usr/sbin/burbumara-daynight ] && /usr/sbin/burbumara-daynight resync >/dev/null 2>&1 &
 	return 0

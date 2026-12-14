@@ -52,7 +52,7 @@ static void apply_gain(int16_t *s, int n, int q12)
 static struct {
     pthread_mutex_t lock;
     IMPAudioIOAttr attr;
-    int has_attr, on, chn_on, vol_q12, vol, gain, alc;
+    int has_attr, on, chn_on, vol_q12, vol, gain, gain_set, alc;
     IMPAudioIChnParam param;
     int16_t *buf;
     int ready;  /* a frame is waiting in buf */
@@ -80,6 +80,8 @@ int IMP_AI_GetPubAttr(int dev, IMPAudioIOAttr *attr)
     return 0;
 }
 
+static double ingenic_gain_db(int gain);
+
 int IMP_AI_Enable(int dev)
 {
     if (!DEV_OK(dev) || !ai.has_attr) return -1;
@@ -87,6 +89,7 @@ int IMP_AI_Enable(int dev)
     if (bm_hw_open()) return -1;
     if (!ai.buf && !(ai.buf = alloc32(MAX_SAMPLES * 2))) return -1;
     if (bm_hw_ai_open(ai.attr.samplerate, ai.attr.numPerFrm)) return -1;
+    if (ai.gain_set) bm_hw_ai_gain(ingenic_gain_db(ai.gain));
     ai.on = 1;
     return 0;
 }
@@ -198,11 +201,16 @@ int IMP_AI_GetVol(int dev, int chn, int *vol)
     return 0;
 }
 
-/* The analogue gain of the codec: kept, not applied yet (phase B). */
+/* The analogue gain of the codec, as Ingenic's: 0..31 is -18..+28.5 dB in
+   1.5 dB steps. Applied at once while the input is on, and when it opens. */
+static double ingenic_gain_db(int gain) { return -18 + 1.5 * gain; }
+
 int IMP_AI_SetGain(int dev, int chn, int gain)
 {
     if (!DEV_OK(dev) || chn != 0 || gain < 0 || gain > 31) return -1;
     ai.gain = gain;
+    ai.gain_set = 1;
+    if (ai.on) bm_hw_ai_gain(ingenic_gain_db(gain));
     return 0;
 }
 

@@ -9,11 +9,13 @@
  */
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <math.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -768,6 +770,62 @@ float bm_hw_temperature(void)
 
 /* ---- audio ---- */
 
+/* The inner codec (ACODEC, /dev/acodec): the microphone's analogue path.
+   Nothing set it before 0.1.16, so the rack recorded from the codec's reset
+   state: line input 1 and 6 dB, about -67 dBFS for a voice in the room.
+   Requests from HiSilicon's acodec.h ('A', _IOWR, unsigned int), the same
+   numbers in the Hi3516EV200 driver (checked in its acodec_ioctl):
+   mixer 6 (0 = input 0, 1 = input 1, 2 = differential), mic gain 10/11
+   (0..15 = 0..30 dB in 2 dB steps, 16 = -1.5 dB, read back from
+   /proc/umap/acodec), boost 20/21, ADC high-pass 35.
+   The board's input and boost come from placa.conf (MIC_INPUT, MIC_BOOST;
+   S95prudynt passes them on); without them the reset state stays. */
+#define BM_ACODEC_SET(nr) _IOWR('A', nr, unsigned int)
+
+static int acodec_fd = -1;
+
+static int acodec_set(int nr, unsigned v)
+{
+    if (acodec_fd < 0) return -1;
+    int r = ioctl(acodec_fd, BM_ACODEC_SET(nr), &v);
+    if (r) BM_LOG("ACODEC request %d (%u): %s", nr, v, strerror(errno));
+    return r;
+}
+
+static void acodec_open(void)
+{
+    if (acodec_fd >= 0) return;
+    const char *dev = getenv("BURBUMARA_ACODEC");
+    acodec_fd = open(dev && *dev ? dev : "/dev/acodec", O_RDWR | O_CLOEXEC);
+    if (acodec_fd < 0) {
+        BM_LOG("no ACODEC (%s): the microphone keeps the codec's settings", strerror(errno));
+        return;
+    }
+    acodec_set(35, 1); /* the ADC's own high-pass: no DC into the chain */
+    const char *in = getenv("BURBUMARA_MIC_INPUT");
+    if (in && *in) {
+        int m = !strcmp(in, "in0") ? 0 : !strcmp(in, "in1") ? 1 : !strcmp(in, "diff") ? 2 : -1;
+        if (m < 0) BM_LOG("MIC_INPUT '%s': in0, in1 or diff", in);
+        else acodec_set(6, m);
+    }
+    const char *b = getenv("BURBUMARA_MIC_BOOST");
+    if (b && *b) {
+        acodec_set(20, atoi(b) ? 1 : 0);
+        acodec_set(21, atoi(b) ? 1 : 0);
+    }
+}
+
+/* Ingenic's analogue gain is in dB: IMP_AI_SetGain's 0..31 is -18..+28.5 in
+   1.5 dB steps (audio.c turns it into dB). Here the nearest the codec has. */
+int bm_hw_ai_gain(double db)
+{
+    unsigned code = db <= -1 ? 16 : db >= 30 ? 15 : (unsigned)lround(db < 0 ? 0 : db / 2);
+    if (acodec_fd < 0) return -1;
+    int r = acodec_set(10, code) | acodec_set(11, code);
+    BM_LOG("microphone gain %.1f dB: codec %.1f dB", db, code == 16 ? -1.5 : code * 2.0);
+    return r ? -1 : 0;
+}
+
 static int ai_on, ao_on, ai_frame, ao_frame;
 
 static void aio_cfg(v4_aud_cnf *c, int rate, int samples)
@@ -792,6 +850,7 @@ int bm_hw_ai_open(int rate, int samples)
     if (!ret) ret = v4_aud.fnEnableDevice(0);
     if (!ret) ret = v4_aud.fnEnableChannel(0, 0);
     if (ret) { BM_LOG("AI open (%d Hz): %#x", rate, ret); return -1; }
+    acodec_open();
     ai_on = 1;
     ai_frame = samples;
     return 0;

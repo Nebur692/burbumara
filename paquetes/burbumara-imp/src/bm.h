@@ -96,6 +96,7 @@ float bm_hw_temperature(void);
 int bm_hw_ai_open(int rate, int samples_per_frame);
 int bm_hw_ai_close(void);
 int bm_hw_ai_read(int16_t *pcm, int samples, uint64_t *pts, int timeout_ms);
+int bm_hw_ai_gain(double db);       /* analogue mic gain, at run time; -1: none */
 int bm_hw_ao_open(int rate, int samples_per_frame);
 int bm_hw_ao_close(void);
 int bm_hw_ao_write(const int16_t *pcm, int samples, int block);
