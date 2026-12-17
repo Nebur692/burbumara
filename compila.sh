@@ -25,6 +25,14 @@ fi
 WORK=${BURBUMARA_WORK:-$HOME/burbumara-work}
 THINGINO_URL=https://github.com/themactep/thingino-firmware.git
 THINGINO_REF=$(tr -d ' \n' <"$REPO/thingino.ref")
+# The kernel commit, per camera. Thingino pins Thingino, not the Ingenic
+# kernel: unless told, it takes whatever the kernel branch has that day
+# (git ls-remote), and the same Thingino commit built another kernel on
+# 17-12-2026 than on 14-12 (one of its own patches no longer applied).
+KERNEL_REF="$REPO/capa/$CAMERA/kernel.ref"
+KERNEL_HASH=$(tr -d ' \n' <"$KERNEL_REF" 2>/dev/null)
+[[ $KERNEL_HASH =~ ^[0-9a-f]{40}$ ]] ||
+	{ echo "capa/$CAMERA/kernel.ref: no kernel commit (40 hex digits)" >&2; exit 1; }
 TH=$WORK/thingino
 
 mkdir -p "$WORK"
@@ -117,5 +125,5 @@ rm -rf "${THINGINO_OUTPUT_DIR:?}"
 export BR2_DL_DIR="$WORK/dl"
 # Fixed rootfs partition: the layout never changes between versions, so an
 # update that writes only kernel + rootfs always fits and data never moves.
-nice -n 5 make -C "$TH" CAMERA="$CAMERA" ROOTFS_PARTITION_KB=7168 all </dev/null
+nice -n 5 make -C "$TH" CAMERA="$CAMERA" ROOTFS_PARTITION_KB=7168 KERNEL_HASH="$KERNEL_HASH" all </dev/null
 ls -la "$THINGINO_OUTPUT_DIR/images"

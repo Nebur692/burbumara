@@ -25,6 +25,8 @@
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
+#include <linux/genetlink.h>
+#include <linux/netlink.h>
 #include <fcntl.h>
 #include <net/if.h>
 #include <netdb.h>
@@ -39,6 +41,7 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -84,6 +87,9 @@
 #endif
 #ifndef WIFI_IF
 #define WIFI_IF       "wlan0"
+#endif
+#ifndef WIRELESS_FILE
+#define WIRELESS_FILE "/proc/net/wireless"
 #endif
 #ifndef LATEST_URL
 #define LATEST_URL    "https://api.github.com/repos/" BURBUMARA_REPO "/releases/latest"
@@ -490,18 +496,128 @@ static int metric(const char *text, const char *name, int stream)
 	return p ? atoi(p + strlen(pat)) : -1;
 }
 
+/* ------------------------------------------------------------------ */
+/* WiFi signal                                                         */
+
+/* nl80211's numbers (linux/nl80211.h, a stable kernel ABI; not every
+ * toolchain ships that header). */
+#define NL80211_CMD_GET_STATION 17
+#define NL80211_ATTR_IFINDEX     3
+#define NL80211_ATTR_STA_INFO   21
+#define NL80211_STA_INFO_SIGNAL  7
+
+/* One generic netlink request with one attribute. */
+static int genl_send(int s, unsigned short type, unsigned short flags, unsigned char cmd,
+	unsigned short atype, const void *adata, unsigned short alen)
+{
+	char m[128];
+	memset(m, 0, sizeof m);
+	struct nlmsghdr *h = (struct nlmsghdr *)m;
+	struct genlmsghdr *g = (struct genlmsghdr *)NLMSG_DATA(h);
+	struct nlattr *a = (struct nlattr *)((char *)g + GENL_HDRLEN);
+	if (NLMSG_LENGTH(GENL_HDRLEN + NLA_HDRLEN + NLA_ALIGN(alen)) > sizeof m) return -1;
+	g->cmd = cmd;
+	g->version = 1;
+	a->nla_type = atype;
+	a->nla_len = NLA_HDRLEN + alen;
+	memcpy((char *)a + NLA_HDRLEN, adata, alen);
+	h->nlmsg_len = NLMSG_LENGTH(GENL_HDRLEN + NLA_HDRLEN + NLA_ALIGN(alen));
+	h->nlmsg_type = type;
+	h->nlmsg_flags = NLM_F_REQUEST | flags;
+	h->nlmsg_seq = 1;
+	return send(s, m, h->nlmsg_len, 0) == (ssize_t)h->nlmsg_len ? 0 : -1;
+}
+
+/* The attribute "type" among the ones in [p, p+len), or NULL. */
+static const struct nlattr *nla_find(const char *p, int len, unsigned short type)
+{
+	while (len >= NLA_HDRLEN) {
+		const struct nlattr *a = (const struct nlattr *)p;
+		if (a->nla_len < NLA_HDRLEN || a->nla_len > len) return NULL;
+		if ((a->nla_type & NLA_TYPE_MASK) == type) return a;
+		len -= NLA_ALIGN(a->nla_len);
+		p += NLA_ALIGN(a->nla_len);
+	}
+	return NULL;
+}
+
+/* The access point's signal as the kernel keeps it, dBm (what iw and
+ * wpa_cli show), asked through nl80211: the MJSXJ02HL's kernel has no
+ * wireless extensions at all. 1 and the value, or 0. */
+static int wifi_nl80211(int *dbm)
+{
+	unsigned ifi = if_nametoindex(WIFI_IF);
+	if (!ifi) return 0;
+	int s = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_GENERIC);
+	if (s < 0) return 0;
+	struct timeval tv = { 1, 0 };
+	setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+	static char r[16384] __attribute__((aligned(4)));
+	int fam = 0, found = 0, done = 0;
+	/* 1. nl80211's family number. */
+	if (genl_send(s, GENL_ID_CTRL, 0, CTRL_CMD_GETFAMILY, CTRL_ATTR_FAMILY_NAME, "nl80211", 8) == 0) {
+		int n = recv(s, r, sizeof r, 0);
+		struct nlmsghdr *h = (struct nlmsghdr *)r;
+		if (n > 0 && NLMSG_OK(h, n) && h->nlmsg_type == GENL_ID_CTRL) {
+			const struct nlattr *a = nla_find((char *)NLMSG_DATA(h) + GENL_HDRLEN,
+				h->nlmsg_len - NLMSG_LENGTH(GENL_HDRLEN), CTRL_ATTR_FAMILY_ID);
+			if (a && a->nla_len >= NLA_HDRLEN + 2) {
+				unsigned short id;
+				memcpy(&id, (const char *)a + NLA_HDRLEN, 2);
+				fam = id;
+			}
+		}
+	}
+	/* 2. The stations of this interface: for a client, its access point. */
+	if (fam && genl_send(s, fam, NLM_F_DUMP, NL80211_CMD_GET_STATION, NL80211_ATTR_IFINDEX, &ifi, 4) == 0) {
+		for (int k = 0; k < 16 && !done; k++) {
+			int n = recv(s, r, sizeof r, 0);
+			if (n <= 0) break;
+			for (struct nlmsghdr *h = (struct nlmsghdr *)r; NLMSG_OK(h, n); h = NLMSG_NEXT(h, n)) {
+				if (h->nlmsg_type == NLMSG_DONE || h->nlmsg_type == NLMSG_ERROR) { done = 1; break; }
+				if (found || h->nlmsg_type != fam) continue;
+				const struct nlattr *si = nla_find((char *)NLMSG_DATA(h) + GENL_HDRLEN,
+					h->nlmsg_len - NLMSG_LENGTH(GENL_HDRLEN), NL80211_ATTR_STA_INFO);
+				if (!si) continue;
+				const struct nlattr *sg = nla_find((const char *)si + NLA_HDRLEN,
+					si->nla_len - NLA_HDRLEN, NL80211_STA_INFO_SIGNAL);
+				if (sg && sg->nla_len >= NLA_HDRLEN + 1) {
+					*dbm = (signed char)*((const char *)sg + NLA_HDRLEN);
+					found = 1;
+				}
+			}
+		}
+	}
+	close(s);
+	return found && *dbm < 0;
+}
+
+/* WiFi signal, dBm. nl80211 first; else the wireless extensions'
+ * "wlan0: 0000   54.  -56. ...", but only a level in dBm: the Realtek
+ * drivers put a 0..100 percentage there (48 on the window camera when the
+ * signal was -52 dBm, 17-12-2026), and a percentage is not a dBm. */
+static int wifi_dbm(int *dbm)
+{
+	if (wifi_nl80211(dbm)) return 1;
+	char t[2048];
+	if (read_file(WIRELESS_FILE, t, sizeof t) > 0) {
+		char *p = strstr(t, WIFI_IF ":");
+		int st, q, lvl;
+		if (p && sscanf(p + strlen(WIFI_IF) + 1, "%x %d. %d.", &st, &q, &lvl) == 3 && lvl < 0 && lvl > -120) {
+			*dbm = lvl;
+			return 1;
+		}
+	}
+	return 0;
+}
+
 static void sensors_json(buf_t *b)
 {
 	char t[2048];
 	bput(b, "{", 1);
 
-	/* WiFi signal, dBm: /proc/net/wireless "wlan0: 0000   54.  -56. ..." */
-	if (read_file("/proc/net/wireless", t, sizeof t) > 0) {
-		char *p = strstr(t, WIFI_IF ":");
-		int st, q, lvl;
-		if (p && sscanf(p + strlen(WIFI_IF) + 1, "%x %d. %d.", &st, &q, &lvl) == 3)
-			bprintf(b, "\"wifi\":%d", lvl);
-	}
+	int dbm;
+	if (wifi_dbm(&dbm)) bprintf(b, "\"wifi\":%d", dbm);
 
 	/* IP address. */
 	int s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
@@ -882,7 +998,7 @@ static void publish_discovery(void)
 	};
 	for (size_t i = 0; i < sizeof S / sizeof S[0]; i++)
 		bprintf(&b, ",\"%s\":{\"p\":\"sensor\",\"name\":\"%s\",\"uniq_id\":\"%s_%s\","
-			"\"stat_t\":\"%s/sensors\",\"val_tpl\":\"{{value_json.%s}}\",%s%s}",
+			"\"stat_t\":\"%s/sensors\",\"val_tpl\":\"{{value_json.%s|default(None)}}\",%s%s}",
 			S[i].obj, nm(S[i].en, S[i].es), C.id, S[i].obj, B, S[i].obj, S[i].extra,
 			strcmp(S[i].obj, "mode") && strcmp(S[i].obj, "sound_level") ? ",\"ent_cat\":\"diagnostic\"" : "");
 
@@ -1150,8 +1266,15 @@ static int mqtt_read(void)
 static volatile sig_atomic_t stop;
 static void on_term(int s) { (void)s; stop = 1; }
 
-int main(void)
+int main(int argc, char **argv)
 {
+	/* burbumara-agente --wifi: the WiFi signal it would send, and out. */
+	if (argc > 1 && !strcmp(argv[1], "--wifi")) {
+		int dbm;
+		if (!wifi_dbm(&dbm)) { puts("unknown"); return 1; }
+		printf("%d dBm\n", dbm);
+		return 0;
+	}
 	openlog("burbumara-agente", LOG_PID, LOG_DAEMON);
 	signal(SIGPIPE, SIG_IGN);
 	signal(SIGTERM, on_term);

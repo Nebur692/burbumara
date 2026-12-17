@@ -57,12 +57,15 @@ camera() {
 	printf '#!/bin/sh\necho reboot >>%s/calls\n' "$R" >"$R/reboot"
 	chmod +x "$R/conf-tool" "$R/ota" "$R/reboot"
 	# The camera's 3.10 kernel has no MemAvailable (measured 11-12-2026).
+	# The window camera's Realtek driver puts a percentage where the level
+	# goes (48 when the signal was -52 dBm, 17-12-2026): not a dBm.
+	printf 'Inter-| sta-|   Quality        |\n face | tus | link level noise |\n    lo: 0000   80.   48.    0.       0      0\n' >"$R/wireless"
 	printf 'MemTotal:          33724 kB\nMemFree:           14880 kB\nBuffers:            1000 kB\nCached:             2796 kB\nSwapCached:        99999 kB\nShmem:               256 kB\n' >"$R/meminfo"
 	gcc -Os -Wall -Wextra -Werror -Wformat-truncation=2 -o "$R/agente" "$SRC" \
 		-DCONF_FILE="\"$R/etc/burbumara.conf\"" -DVERSION_FILE="\"$R/version\"" \
 		-DOS_RELEASE="\"$R/os-release\"" -DCONF_TOOL="\"$R/conf-tool\"" -DOTA_TOOL="\"$R/ota\"" -DOTA_LAST="\"$R/ota.last\"" -DMEMINFO_FILE="\"$R/meminfo\"" \
 		-DPRUDYNT_SOCK="\"$R/prudynt.sock\"" -DRUN_DIR="\"$R/run/burbumara\"" \
-		-DMODE_FILE="\"$R/run/thingino/daynight_mode\"" -DWIFI_IF='"lo"' -DSD_BLOCK="\"$R/sdblock\"" \
+		-DMODE_FILE="\"$R/run/thingino/daynight_mode\"" -DWIFI_IF='"lo"' -DWIRELESS_FILE="\"$R/wireless\"" -DSD_BLOCK="\"$R/sdblock\"" \
 		-DLATEST_URL="\"file://$R/latest.json\"" -DREBOOT_CMD="\"$R/reboot\"" -DFIRST_CHECK=1 \
 		-DPLAY_FIFO="\"$R/play\"" -DPLAY_CTRL="\"$R/playctl\"" -DCHIME_FILE="\"$R/timbre.wav\"" \
 		-DLATEST_TEST_URL="\"file://$R/latest-test.json\"" -DRELEASE_BASE="\"https://rel.test/v\"" \
@@ -120,10 +123,16 @@ check "sensors: memory and mode"        '[ -n "$(field $T/sensors memory)" ] && 
 check "sensors: no microSD card"        '[ "$(field $T/sensors sd_card)" = OFF ]'
 # free + buffers + cache - shared = 18420 kB = 18.0 MB (SwapCached not taken for Cached)
 check "sensors: memory without MemAvailable" '[ "$(field $T/sensors memory)" = 18.0 ]'
+# WiFi: "lo" is no WiFi to nl80211, so the wireless extensions are what is left.
+check "sensors: no WiFi from a percentage" '[ -z "$(field $T/sensors wifi)" ] && [ "$("$R/agente" --wifi)" = unknown ]'
+# A message without a key: the template says unknown, never a warning in Home Assistant.
+check "discovery: templates take a missing key" 'python3 -c "import json,sys; c=json.load(open(\"$BASE/disc.json\"))[\"cmps\"]; sys.exit(not all(c[k][\"val_tpl\"]==\"{{value_json.%s|default(None)}}\" % k for k in (\"wifi\",\"fps_main\",\"fps_detect\",\"sound_level\",\"ip\",\"memory\",\"last_boot\")))"'
+sed -i 's/  80\.   48\. /  80.  -56. /' "$R/wireless"
 
 # 3. Commands, as Home Assistant sends them.
 put $T/set/mic_vol 55.0
 check "number: mic volume 55"           'until_ 10 "[ \"\$(field $T/state mic_vol)\" = 55 ]"'
+check "sensors: WiFi -56 dBm"            'until_ 10 "[ \"\$(field $T/sensors wifi)\" = -56 ]" && [ "$("$R/agente" --wifi)" = "-56 dBm" ]'
 check "number: kept in prudynt.user"    '[ "$(j "$R/etc/prudynt.user.json" audio.mic_vol)" = 55 ]'
 put $T/set/mic_vol 500; put $T/set/mic_vol abc; sleep 1
 check "number: out of range ignored"    '[ "$(field $T/state mic_vol)" = 55 ]'
