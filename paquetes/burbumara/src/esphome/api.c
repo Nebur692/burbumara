@@ -45,6 +45,7 @@ struct es_conn {
 	enum st st;
 	int noise;
 	int hello, subscribed, log_level;
+	int before_key;                 /* opened before the key changed: it ends */
 	time_t last_rx, last_ping;
 	pb_t rx, tx;
 	size_t txoff;
@@ -60,12 +61,20 @@ static es_conn_t *conns[ES_MAX_CLIENTS];
 static char dev_name[64], dev_mac[16];
 static uint8_t key[NOISE_KEY];
 static int has_key;
+static long long key_switch_at;       /* ms: when sessions from before a new key end */
 
 static time_t mono(void)
 {
 	struct timespec ts;
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 	return ts.tv_sec;
+}
+
+static long long mono_ms(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
 /* ------------------------------------------------------------------ */
@@ -264,6 +273,10 @@ static void on_message(es_conn_t *c, unsigned type, const uint8_t *d, size_t n)
 		pb_bool(&m, 26, !has_key);        /* api_encryption_provisionable */
 		es_send(c, ES_DEVICE_INFO_RESP, &m);
 		break;
+	case ES_DEVICE_CAPS_REQ:
+		if (H->capabilities) H->capabilities(&m);
+		es_send(c, ES_DEVICE_CAPS_RESP, &m);
+		break;
 	case ES_LIST_REQ:
 		H->list_entities(c);
 		es_send(c, ES_LIST_DONE, NULL);
@@ -307,11 +320,14 @@ static void on_message(es_conn_t *c, unsigned type, const uint8_t *d, size_t n)
 		pb_bool(&m, 1, ok);
 		es_send(c, ES_NOISE_SET_KEY_RESP, &m);
 		if (ok) {
-			/* Sessions opened before the key (this one too) end: Home
-			 * Assistant comes back with the key. */
+			/* Sessions opened before the key (this one too) end, as ESPHome
+			 * does it: 100 ms later, with a DisconnectRequest, so Home
+			 * Assistant has the answer first and sees a clean goodbye; it
+			 * comes back with the key. */
 			syslog(LOG_NOTICE, "esphome: encryption key %s", has_key ? "set" : "cleared");
 			for (int i = 0; i < ES_MAX_CLIENTS; i++)
-				if (conns[i]) conns[i]->st = ST_CLOSING;
+				if (conns[i]) conns[i]->before_key = 1;
+			key_switch_at = mono_ms() + 100;
 		}
 		break;
 	}
@@ -543,6 +559,14 @@ void es_stop(void)
 	noise_wipe(key, sizeof key);
 }
 
+/* Waiting for a key switch: poll() should not sleep past it. */
+int es_poll_timeout(int ms)
+{
+	if (!key_switch_at) return ms;
+	long long left = key_switch_at - mono_ms();
+	return left < 0 ? 0 : left < ms ? (int)left : ms;
+}
+
 int es_poll_fds(struct pollfd *fds, int max)
 {
 	int n = 0;
@@ -552,6 +576,18 @@ int es_poll_fds(struct pollfd *fds, int max)
 			fds[n++] = (struct pollfd){ .fd = conns[i]->fd,
 				.events = (short)(POLLIN | (conns[i]->tx.n > conns[i]->txoff ? POLLOUT : 0)) };
 	return n;
+}
+
+/* The sessions from before a new key, once its moment has come. */
+static void es_key_switch(void)
+{
+	if (!key_switch_at || mono_ms() < key_switch_at) return;
+	key_switch_at = 0;
+	for (int i = 0; i < ES_MAX_CLIENTS; i++)
+		if (conns[i] && conns[i]->before_key && conns[i]->st != ST_CLOSING) {
+			if (conns[i]->hello) es_send(conns[i], ES_DISCONNECT_REQ, NULL);
+			conns[i]->st = ST_CLOSING;
+		}
 }
 
 void es_poll_handle(const struct pollfd *fds, int n)
@@ -566,6 +602,7 @@ void es_poll_handle(const struct pollfd *fds, int n)
 			if (fds[j].revents & (POLLIN | POLLHUP | POLLERR)) conn_read(c);
 		}
 	}
+	es_key_switch();
 	/* Closing: what was queued (a reject, a disconnect) goes first. */
 	for (int i = 0; i < ES_MAX_CLIENTS; i++)
 		if (conns[i] && conns[i]->st == ST_CLOSING) {

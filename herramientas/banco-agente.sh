@@ -70,4 +70,6 @@ mkdir -p "$BASE/placa/etc/burbumara" "$BASE/placa/sdblock"
 printf 'IRLED_PIN=54\nIRLED_PWM=3\nIRLED_PWM_MUX="0x112C006C 2"\nLED_OK_PIN=53\nLED_FAIL_PIN=52\n' >"$BASE/placa/etc/burbumara/placa.conf"
 echo "OK    build: no warnings with -Werror"
 
-python3 -I "$REPO/herramientas/banco-agente.py" "$BASE"
+# Another driver on the same test cameras (banco-ha.py, against a real Home
+# Assistant): BANCO_EJECUTA names it.
+python3 -I "${BANCO_EJECUTA:-$REPO/herramientas/banco-agente.py}" "$BASE"

@@ -204,6 +204,10 @@ async def main():
     check("device: model, maker, versions", i.model == "Test camera (T31N)" and i.manufacturer == "BurbuMara"
           and i.project_name == "BurbuMara.Test camera (T31N)" and i.project_version == "0.1.0" and i.esphome_version)
     check("device: encryption offered, no key yet", i.api_encryption_supported and i.api_encryption_provisionable)
+    # API 1.15 on, Home Assistant asks for the capabilities and waits for them
+    # (found against a real Home Assistant 2026.12.2: a timeout every 10 s).
+    caps = await asyncio.wait_for(ha.c.device_capabilities(), 5)
+    check("device: capabilities answered (voice: satellite)", caps.voice_assistant.feature_flags == 61)
     kinds = {}
     for e in ha.ents.values():
         kinds[type(e).__name__] = kinds.get(type(e).__name__, 0) + 1
@@ -219,7 +223,7 @@ async def main():
     check("entities: English names", ha.ents["camera"].name == "Camera" and ha.ents["daynight"].name == "Day/night")
     rp = ha.ents["root_pass"]
     check("root box: a password text, no state", type(rp).__name__ == "TextInfo" and rp.mode == 1 and rp.min_length == 8
-          and ha.full("root_pass") is not None and ha.full("root_pass").state == "")
+          and ha.full("root_pass") is not None and ha.full("root_pass").missing_state)
     check("categories: camera main, flip config, wifi diagnostic", ha.ents["camera"].entity_category == 0
           and ha.ents["flip"].entity_category == 1 and ha.ents["wifi"].entity_category == 2)
     check("keys: all different", len({e.key for e in ha.ents.values()}) == len(ha.ents))
@@ -578,4 +582,5 @@ async def main():
     return fails
 
 
-sys.exit(1 if asyncio.run(main()) else 0)
+if __name__ == "__main__":
+    sys.exit(1 if asyncio.run(main()) else 0)

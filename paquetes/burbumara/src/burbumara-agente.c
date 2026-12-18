@@ -1251,7 +1251,10 @@ static unsigned state_msg(const xent_t *x, pb_t *m)
 		case K_NUMBER:
 			if (have) pb_float(m, 2, (float)atoi(v)); else pb_bool(m, 3, 1);
 			return ES_NUMBER_STATE;
-		case K_TEXT:                            /* a password: never sent back */
+		case K_TEXT:
+			/* A password: never sent back. "No state", not an empty one:
+			 * Home Assistant checks a state against min_length. */
+			pb_bool(m, 3, 1);
 			return ES_TEXT_STATE;
 		default:
 			return 0;
@@ -1501,6 +1504,14 @@ static void h_device_info(pb_t *m)
 	pb_uint(m, 17, voz_features());
 }
 
+static void h_capabilities(pb_t *m)
+{
+	pb_t va = {0};
+	pb_uint(&va, 1, voz_features());     /* VoiceAssistantCapabilities.feature_flags */
+	pb_msg(m, 2, &va);
+	pb_free(&va);
+}
+
 static void h_list(es_conn_t *c)
 {
 	for (size_t i = 0; i < NX; i++) {
@@ -1542,6 +1553,7 @@ static int h_save_key(const uint8_t key[NOISE_KEY])
 
 static const es_handlers_t HANDLERS = {
 	.device_info = h_device_info,
+	.capabilities = h_capabilities,
 	.list_entities = h_list,
 	.states = h_states,
 	.message = on_command,
@@ -1594,7 +1606,7 @@ int main(int argc, char **argv)
 		int nj = 0;
 		if (job_fd >= 0) { fds[ne + nm_ + nv] = (struct pollfd){ .fd = job_fd, .events = POLLIN }; nj = 1; }
 		/* A child may end at any time: check at least every 200 ms then. */
-		int pr = poll(fds, (nfds_t)(ne + nm_ + nv + nj), job_pid ? 200 : 1000);
+		int pr = poll(fds, (nfds_t)(ne + nm_ + nv + nj), es_poll_timeout(job_pid ? 200 : 1000));
 		if (pr < 0 && errno != EINTR) break;
 		if (pr > 0) {
 			es_poll_handle(fds, ne);

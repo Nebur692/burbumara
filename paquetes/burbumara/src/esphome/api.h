@@ -44,6 +44,7 @@ enum {
 	ES_VA_ANNOUNCE = 119, ES_VA_ANNOUNCE_FINISHED = 120,
 	ES_VA_CONFIG_REQ = 121, ES_VA_CONFIG_RESP = 122, ES_VA_SET_CONFIG = 123,
 	ES_NOISE_SET_KEY = 124, ES_NOISE_SET_KEY_RESP = 125,
+	ES_DEVICE_CAPS_REQ = 149, ES_DEVICE_CAPS_RESP = 150,
 };
 
 /* Log levels of SubscribeLogsResponse. */
@@ -54,6 +55,9 @@ typedef struct es_conn es_conn_t;
 typedef struct {
 	/* DeviceInfoResponse: the agent fills the fields it owns. */
 	void (*device_info)(pb_t *msg);
+	/* DeviceCapabilitiesResponse (API 1.15 on: Home Assistant asks for it
+	 * and waits, on an authenticated connection). */
+	void (*capabilities)(pb_t *msg);
 	/* Every ListEntities*Response for this client (es_send), then the
 	 * server sends ListEntitiesDone. */
 	void (*list_entities)(es_conn_t *c);
@@ -77,6 +81,8 @@ void es_stop(void);
  * many), es_poll_handle handles what poll() found on them. es_tick does the
  * timeouts; call it about once a second. */
 int es_poll_fds(struct pollfd *fds, int max);
+/* The longest poll() may wait (ms), at most ms. */
+int es_poll_timeout(int ms);
 void es_poll_handle(const struct pollfd *fds, int n);
 void es_tick(void);
 
