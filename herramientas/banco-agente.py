@@ -377,10 +377,12 @@ async def main():
     check("voice: satellite features", ha.info.voice_assistant_feature_flags == 61)
     cfg = await ha.c.get_voice_assistant_configuration(5)
     check("voice: no wake word on the camera itself", cfg.max_active_wake_words == 0 and not cfg.available_wake_words)
-    runs, audio, stops = [], [], []
+    runs, audio, stops, run_times = [], [], [], []
+    end_on_stop = False
 
     async def on_start(conversation_id, flags, audio_settings, wake_word_phrase):
         runs.append((conversation_id, flags))
+        run_times.append(time.monotonic())
         return 0                                  # 0: the audio comes over the API
 
     async def on_audio(data, data2=b""):         # Home Assistant's handler takes a second channel
@@ -388,6 +390,10 @@ async def main():
 
     async def on_stop(abort):
         stops.append(abort)
+        # Home Assistant ends a run the device stops with that run's RUN_END,
+        # which arrives after the device has asked for its next run.
+        if end_on_stop:
+            ha.c.send_voice_assistant_event(VoiceAssistantEventType.VOICE_ASSISTANT_RUN_END, {})
 
     unsub = ha.c.subscribe_voice_assistant(handle_start=on_start, handle_stop=on_stop, handle_audio=on_audio)
     await asyncio.sleep(0.5)
@@ -471,6 +477,46 @@ async def main():
     check(f"voice: standby, the button does nothing ({len(runs)} runs: {runs[5:]})", len(runs) == 6)
     ha.c.switch_command(ha.key("camera"), True)
     await until(lambda: ha.st("camera") is True)
+    # Home Assistant's wake word service restarting ends every run at once
+    # (seen 18-12-2026: eleven runs in two seconds): the camera waits more
+    # each time instead of asking again in a loop.
+    n0 = len(runs)
+    voz_log = []
+    ha.c.subscribe_logs(lambda m: voz_log.append(m.message.decode("utf-8", "replace")), log_level=LogLevel.LOG_LEVEL_VERY_VERBOSE)
+    ha.c.switch_command(ha.key("wake_word"), True)
+    # The speaker may still count as busy (the timer's chime: this stand-in
+    # never reports it audible, so the agent waits its 20 s): the 8 s are
+    # counted from the first run.
+    await until(lambda: len(runs) > n0, 30)
+    seen = n0
+    t0 = run_times[n0] if len(run_times) > n0 else time.monotonic()
+    while time.monotonic() - t0 < 8:
+        if len(runs) > seen:
+            seen = len(runs)
+            ha.c.send_voice_assistant_event(ev.VOICE_ASSISTANT_RUN_END, {})
+        await asyncio.sleep(0.05)
+    quick = len(runs) - n0
+    gaps = [round(b - a, 1) for a, b in zip(run_times[n0:], run_times[n0 + 1:])]
+    # Waits of 1, 2, 4 s: runs at about 0, 1, 3 and 7 s.
+    check(f"voice: runs ended at once, it waits 1, 2, 4 s ({quick} runs in 8 s, gaps {gaps})", 3 <= quick <= 4)
+    if not 3 <= quick <= 4:
+        print("      " + "\n      ".join(l for l in voz_log if "voz" in l)[-1500:])
+    # The "Ask" button while listening for the wake word (seen 18-12-2026:
+    # the old run's end came after the new run had started and ended it,
+    # eight runs in three seconds). Its end must not touch the new run.
+    await asyncio.sleep(6)                      # the waits above are over
+    n0 = len(runs)
+    ha.c.send_voice_assistant_event(ev.VOICE_ASSISTANT_RUN_START, {})
+    await asyncio.sleep(0.3)
+    end_on_stop = True
+    ha.c.button_command(ha.key("assist"))
+    await asyncio.sleep(4)
+    end_on_stop = False
+    new = runs[n0:]
+    check(f"voice: Ask while listening for the wake word, one run that stays ({new})", len(new) == 1 and new[0][1] == 1)
+    ha.c.send_voice_assistant_event(ev.VOICE_ASSISTANT_RUN_END, {})
+    ha.c.switch_command(ha.key("wake_word"), False)
+    await until(lambda: ha.st("wake_word") is False)
     unsub()
 
     # 6. Logs: Home Assistant follows them.

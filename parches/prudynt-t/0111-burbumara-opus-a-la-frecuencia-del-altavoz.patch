@@ -1,0 +1,85 @@
+BurbuMara: Opus decoded straight to the speaker's rate.
+
+prudynt decoded Opus at 48 kHz always, and on these cameras the speaker runs
+at 16 kHz: the 48 -> 16 kHz step fell to the linear resampler, which has no
+anti-aliasing filter, so what lay above 8 kHz folded back into the band and
+Home Assistant's text-to-speech sounded metallic (heard on the rack,
+18-12-2026). Opus decodes to 8, 12, 16, 24 or 48 kHz with its own filters:
+it now decodes to the speaker's rate when Opus has it, and no resampling is
+left. Ogg Opus counts its pre-skip at 48 kHz: it is scaled to that rate.
+--- a/src/audio/playback/AudioOutputControl.cpp
++++ b/src/audio/playback/AudioOutputControl.cpp
+@@ -1329,6 +1329,24 @@
+ #endif
+ 
+ #if defined(USE_OPUS) && USE_OPUS
++// BurbuMara: Opus decodes straight to the speaker's rate when Opus has that
++// rate (it decodes to 8, 12, 16, 24 or 48 kHz, its own filters doing the
++// work). Decoding to 48 kHz always left a 48 -> 16 kHz step to the linear
++// resampler, which has no anti-aliasing filter: what lay above 8 kHz folded
++// back into the band, and speech sounded metallic. Ogg Opus counts its
++// pre-skip at 48 kHz: it is scaled to the rate decoded to.
++int burbuOpusDecodeRate() {
++  switch (effectiveOutputSampleRate()) {
++  case 8000:
++  case 12000:
++  case 16000:
++  case 24000:
++    return effectiveOutputSampleRate();
++  default:
++    return 48000;
++  }
++}
++
+ bool decodeOpusFile(const std::string &path, std::vector<int16_t> &samples,
+                     int &sampleRate) {
+   constexpr int kOpusSampleRate = 48000;
+@@ -1377,18 +1395,20 @@
+         return false;
+       }
+ 
++      const int decodeRate = burbuOpusDecodeRate();
+       uint16_t preSkip = readLe16(packet.data() + 10);
+-      samplesToDiscard = preSkip;
++      samplesToDiscard = static_cast<int>(
++          static_cast<int64_t>(preSkip) * decodeRate / kOpusSampleRate);
+ 
+       int opusError = 0;
+-      decoder = opus_decoder_create(kOpusSampleRate, opusChannels, &opusError);
++      decoder = opus_decoder_create(decodeRate, opusChannels, &opusError);
+       if (opusError != OPUS_OK || !decoder) {
+         LOG_ERROR("AudioOutputControl: failed to create Opus decoder: "
+                   << opus_strerror(opusError));
+         return false;
+       }
+ 
+-      sampleRate = kOpusSampleRate;
++      sampleRate = decodeRate;
+     } else if (packetIndex == 1) {
+       if (packet.size() < 8 || std::memcmp(packet.data(), "OpusTags", 8) != 0) {
+         LOG_WARN("AudioOutputControl: unexpected Opus comment packet in '"
+@@ -2377,19 +2397,21 @@
+         return false;
+       }
+ 
++      const int decodeRate = burbuOpusDecodeRate();
+       uint16_t preSkip = readLe16(packet.data() + 10);
+-      samplesToDiscard_ = preSkip;
++      samplesToDiscard_ = static_cast<int>(
++          static_cast<int64_t>(preSkip) * decodeRate / kOpusSampleRate);
+ 
+       int opusError = 0;
+       decoder_ =
+-          opus_decoder_create(kOpusSampleRate, opusChannels_, &opusError);
++          opus_decoder_create(decodeRate, opusChannels_, &opusError);
+       if (!decoder_ || opusError != OPUS_OK) {
+         LOG_ERROR("AudioOutputControl: opus_decoder_create failed: "
+                   << opus_strerror(opusError));
+         decoder_ = nullptr;
+         return false;
+       }
+-      sampleRate_ = kOpusSampleRate;
++      sampleRate_ = decodeRate;
+       ++packetIndex_;
+       return true;
+     }

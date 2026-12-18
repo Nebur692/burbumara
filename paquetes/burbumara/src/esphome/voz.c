@@ -57,6 +57,18 @@ static int again;                    /* listen again after the answer (no wake w
 static int announce_wait;            /* an announcement plays: tell Home Assistant when done */
 static int announce_conv;            /* ... and then listen */
 static time_t since, backoff_until, conv_at;
+/* A wake word run Home Assistant ends at once, with no wake word heard (its
+ * wake word service restarting, seen 18-12-2026: eleven runs in two
+ * seconds), waits before the next one: 1, 2, 4... up to 30 s. */
+static time_t run_at;
+static int quick_ends, heard;
+/* A run the camera stops after Home Assistant started it (its RUN_START came)
+ * still gets its own RUN_END, after the next run has started: that end, and
+ * whatever else the old run sends, must not end the new one (seen 18-12-2026:
+ * the "Ask" button while listening for the wake word, eight runs in three
+ * seconds). Its events are dropped until its RUN_END, 3 s at most. */
+static int run_started, stale;
+static time_t stale_at;
 static char conv_id[64], answer[2048];
 static int pcm = -1;
 static uint8_t buf[CHUNK];
@@ -161,6 +173,9 @@ static void start(int wake)
 	answer[0] = 0;
 	request(1, (wake ? R_USE_WAKE_WORD : 0) | R_USE_VAD);
 	set(V_STARTING);
+	run_at = since;
+	heard = 0;
+	run_started = 0;
 	O->log(LOG_INFO, "voz: %s", wake ? "listening for the wake word" : "listening");
 }
 
@@ -177,7 +192,12 @@ static void end_run(void)
 	if (st == V_STARTING || st == V_LISTENING || st == V_WAITING) {
 		mic_close();
 		if (ha) request(0, 0);
+		if (run_started) {
+			stale = 1;
+			stale_at = now_s();
+		}
 	}
+	run_started = 0;
 	set(V_IDLE);
 }
 
@@ -231,8 +251,19 @@ static void on_event(const uint8_t *d, size_t n)
 	pb_in(&in, d, n);
 	while (pb_next(&in, &f))
 		if (f.field == 1) ev = (int)f.v;
+	if (stale && now_s() - stale_at > 3) stale = 0;
+	if (stale) {
+		/* The run the camera stopped: its events, then its end. */
+		if (ev == EV_RUN_END) stale = 0;
+		return;
+	}
 	switch (ev) {
+	case EV_RUN_START:
+		run_started = 1;
+		break;
 	case EV_WAKE_WORD_END:
+		heard = 1;
+		quick_ends = 0;
 		O->log(LOG_INFO, "voz: wake word heard");
 		break;
 	case EV_STT_VAD_END:
@@ -253,6 +284,15 @@ static void on_event(const uint8_t *d, size_t n)
 		if (event_data(d, n, "url", v, sizeof v) && v[0]) cp(answer, sizeof answer, v);
 		break;
 	case EV_RUN_END:
+		if (wake_run && !heard && now_s() - run_at < 3) {
+			int wait = quick_ends < 5 ? 1 << quick_ends : 30;
+			quick_ends++;
+			backoff_until = now_s() + wait;
+			if (quick_ends == 3)
+				O->log(LOG_WARNING, "E-voz: Home Assistant ends the wake word runs at once; waiting between them");
+		} else if (wake_run) {
+			quick_ends = 0;
+		}
 		if (st == V_STARTING || st == V_LISTENING) mic_close();
 		if (answer[0] && O->play(answer, 1) == 0) {
 			set(V_ANSWERING);
