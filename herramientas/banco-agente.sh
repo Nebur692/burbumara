@@ -49,14 +49,14 @@ camera() {
 	# goes (48 when the signal was -52 dBm, 17-12-2026): not a dBm.
 	printf 'Inter-| sta-|   Quality        |\n face | tus | link level noise |\n    lo: 0000   80.   48.    0.       0      0\n' >"$R/wireless"
 	gcc -Os -Wall -Wextra -Werror -Wformat-truncation=2 -I"$SRC" -o "$R/agente" \
-		"$SRC/burbumara-agente.c" "$SRC"/esphome/api.c "$SRC"/esphome/pb.c "$SRC"/esphome/noise.c "$SRC"/esphome/mdns.c \
+		"$SRC/burbumara-agente.c" "$SRC"/esphome/api.c "$SRC"/esphome/pb.c "$SRC"/esphome/noise.c "$SRC"/esphome/mdns.c "$SRC"/esphome/voz.c \
 		-DCONF_FILE="\"$R/etc/burbumara.conf\"" -DVERSION_FILE="\"$R/version\"" -DHOSTNAME_FILE="\"$R/etc/hostname\"" \
 		-DOS_RELEASE="\"$R/os-release\"" -DCONF_TOOL="\"$R/conf-tool\"" -DOTA_TOOL="\"$R/ota\"" -DOTA_LAST="\"$R/ota.last\"" -DMEMINFO_FILE="\"$R/meminfo\"" \
 		-DPRUDYNT_SOCK="\"$R/prudynt.sock\"" -DRUN_DIR="\"$R/run/burbumara\"" \
 		-DMODE_FILE="\"$R/run/thingino/daynight_mode\"" -DWIFI_IF='"lo"' -DMDNS_IF='"eth0"' -DMDNS_LOOP=1 \
 		-DWIRELESS_FILE="\"$R/wireless\"" -DSD_BLOCK="\"$R/sdblock\"" \
 		-DLATEST_URL="\"file://$R/latest.json\"" -DREBOOT_CMD="\"$R/reboot\"" -DFIRST_CHECK=1 \
-		-DPLAY_FIFO="\"$R/play\"" -DPLAY_CTRL="\"$R/playctl\"" -DCHIME_FILE="\"$R/timbre.wav\"" \
+		-DPLAY_FIFO="\"$R/play\"" -DPLAY_CTRL="\"$R/playctl\"" -DCHIME_FILE="\"$R/timbre.wav\"" -DPCM_TAP="\"$R/audio_in.pcm\"" \
 		-DLATEST_TEST_URL="\"file://$R/latest-test.json\"" -DRELEASE_BASE="\"https://rel.test/v\"" \
 		-lmbedcrypto -lm || { echo "FAIL  build (gcc -Wall -Wextra -Werror)"; exit 1; }
 }

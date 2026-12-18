@@ -20,7 +20,9 @@ protocol an ESPHome device speaks, so Home Assistant adds the camera with its ES
 | sound level only | an **Assist satellite**: talk to Home Assistant's voice assistant through the camera and hear the answer on its speaker; announcements that ask a question (*start a conversation*); timers |
 
 Wake word: detected by Home Assistant (openWakeWord), on the audio the camera streams while it listens. The cameras' CPUs
-already carry the video.
+already carry the video. Listening for it is a switch, *Listen for the wake word*, off by default: it streams the
+microphone to Home Assistant all the time. Without it, the camera listens when asked: the *Ask the assistant* button, or
+an announcement that asks something (`assist_satellite.start_conversation`).
 
 ### How it is built
 
@@ -34,7 +36,9 @@ diagnostics, updates, the speaker through prudynt) and gets a new transport, in 
   several clients at once, keepalive.
 - `mdns.c`: an mDNS responder for `_esphomelib._tcp`, so Home Assistant discovers the camera and follows its address.
 - `voz.c`: the voice assistant: the microphone, after BurbuMara's own audio chain in prudynt, comes to the agent as 16 kHz
-  PCM over a local socket; the agent streams it to Home Assistant while a pipeline runs and plays the answer.
+  PCM through prudynt's own audio tap (a FIFO it writes only while someone reads it); the agent streams it to Home
+  Assistant while a pipeline runs and plays the answer. prudynt patch 0110 lets the player pipe take Home Assistant's
+  long URLs (it cut every command at 512 bytes).
 
 The agent never blocks on the network: the update check (curl) runs as a child process read in the same loop, so a voice
 stream is never held up.
@@ -76,7 +80,9 @@ integración de ESPHome.
 | solo el nivel de sonido | un **satélite de Assist**: hablar con el asistente de voz de Home Assistant a través de la cámara y oír la respuesta por su altavoz; avisos que hacen una pregunta (*iniciar una conversación*); temporizadores |
 
 Palabra de activación: la detecta Home Assistant (openWakeWord), sobre el audio que la cámara le manda mientras escucha. Los
-procesadores de las cámaras ya van cargados con el vídeo.
+procesadores de las cámaras ya van cargados con el vídeo. Escucharla es un interruptor, *Escuchar la palabra de activación*,
+apagado por defecto: manda el micrófono a Home Assistant todo el rato. Sin él, la cámara escucha cuando se le pide: el botón
+*Preguntar al asistente*, o un aviso que pregunta algo (`assist_satellite.start_conversation`).
 
 ### Cómo se construye
 
@@ -90,8 +96,9 @@ diagnóstico, las actualizaciones, el altavoz por prudynt) y recibe un transport
   varios clientes a la vez, keepalive.
 - `mdns.c`: un respondedor mDNS de `_esphomelib._tcp`, para que Home Assistant descubra la cámara y siga su dirección.
 - `voz.c`: el asistente de voz: el micrófono, después de la cadena de audio propia de BurbuMara en prudynt, llega al agente
-  como PCM de 16 kHz por un socket local; el agente se lo manda a Home Assistant mientras corre una consulta y reproduce la
-  respuesta.
+  como PCM de 16 kHz por la toma de audio que ya trae prudynt (una FIFO en la que solo escribe mientras alguien la lee); el
+  agente se lo manda a Home Assistant mientras corre una consulta y reproduce la respuesta. El parche 0110 de prudynt deja
+  que la tubería del reproductor acepte las URL largas de Home Assistant (cortaba cada orden a los 512 bytes).
 
 El agente nunca se queda esperando a la red: la búsqueda de versiones (curl) corre como proceso hijo leído en el mismo
 bucle, así que una conversación de voz nunca se queda parada.

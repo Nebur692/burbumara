@@ -46,6 +46,7 @@
 #include "esphome/api.h"
 #include "esphome/mdns.h"
 #include "esphome/pb.h"
+#include "esphome/voz.h"
 
 #ifndef BURBUMARA_REPO
 #define BURBUMARA_REPO "Nebur692/burbumara"
@@ -120,6 +121,9 @@
 #endif
 #ifndef PLAY_CTRL
 #define PLAY_CTRL     "/run/prudynt/audio_out_ctrl"   /* prudynt: STOP */
+#endif
+#ifndef PCM_TAP
+#define PCM_TAP       "/run/prudynt/audio_in.pcm"     /* prudynt: the microphone, 16 kHz */
 #endif
 #ifndef CHIME_FILE
 #define CHIME_FILE    "/usr/share/burbumara/timbre.wav"
@@ -410,6 +414,10 @@ static const ent_t ENTS[] = {
 	  .min = -30, .max = 120 },
 	{ E("ipv6", "IPv6", "IPv6", "IPV6", "mdi:ip-network-outline", SWITCH) },
 	{ E("test_versions", "Test versions", "Versiones de prueba", "TEST_VERSIONS", "mdi:flask-outline", SWITCH) },
+	/* The voice assistant listens for Home Assistant's wake word: off
+	 * until wanted (it streams the microphone to Home Assistant). */
+	{ E("wake_word", "Listen for the wake word", "Escuchar la palabra de activación", "VOICE_WAKE",
+	    "mdi:account-voice", SWITCH) },
 	/* Write only: Home Assistant never gets it back (no state). */
 	{ E("root_pass", "Root password", "Contraseña de root", "ROOT_PASS", "mdi:form-textbox-password", TEXT),
 	  .min = 8, .max = 63 },
@@ -968,6 +976,9 @@ static void start_update(void)
 enum { MP_IDLE = 1, MP_PLAYING = 2, MP_ANNOUNCING = 4, MP_OFF = 5 };
 static int mp_state = MP_IDLE;       /* while nothing plays */
 static time_t mp_since, mp_heard;    /* when it started; last time it was audible */
+/* What plays next (the voice assistant's announcement after its chime). */
+static char mp_next[2][PLAY_URL_MAX + 1];
+static int mp_next_ann[2], mp_queued;
 
 /* One line to prudynt's player. Non-blocking: no prudynt (standby, a
  * restart) means no reader, and the agent must not wait for one. */
@@ -1017,6 +1028,19 @@ static void speaker_stop(void)
 {
 	to_player(PLAY_CTRL, "STOP\n");
 	mp_state = MP_IDLE;
+	mp_queued = 0;
+}
+
+static int speaker_busy(void) { return mp_state == MP_PLAYING || mp_state == MP_ANNOUNCING || mp_queued; }
+
+/* After what plays now (the voice assistant's sounds). */
+static int speaker_queue(const char *what, int announce)
+{
+	if (!speaker_busy()) return speaker_play(what, announce);
+	if (mp_queued == 2 || strlen(what) > PLAY_URL_MAX) return -1;
+	scopy(mp_next[mp_queued], sizeof mp_next[0], what);
+	mp_next_ann[mp_queued++] = announce;
+	return 0;
 }
 
 /* Back to idle once it has been quiet for 2 s after being heard, or when
@@ -1026,7 +1050,18 @@ static void speaker_watch(void)
 	time_t now = mono();
 	if (FA.speaking) mp_heard = now;
 	if (mp_state != MP_PLAYING && mp_state != MP_ANNOUNCING) return;
-	if ((mp_heard && now - mp_heard >= 2) || (!mp_heard && now - mp_since >= 20)) mp_state = MP_IDLE;
+	if ((mp_heard && now - mp_heard >= 2) || (!mp_heard && now - mp_since >= 20)) {
+		mp_state = MP_IDLE;
+		if (mp_queued) {
+			char what[PLAY_URL_MAX + 1];
+			int ann = mp_next_ann[0];
+			scopy(what, sizeof what, mp_next[0]);
+			memmove(mp_next[0], mp_next[1], sizeof mp_next[0]);
+			mp_next_ann[0] = mp_next_ann[1];
+			mp_queued--;
+			speaker_play(what, ann);
+		}
+	}
 }
 
 /* ------------------------------------------------------------------ */
@@ -1049,6 +1084,8 @@ static const xent_t EXTRA[] = {
 	{ "check_update", "Check for updates", "Buscar actualizaciones", "mdi:cloud-refresh", NULL, NULL,
 	  K_BUTTON, CAT_CONFIG, 0, 0, NULL, 0 },
 	{ "chime", "Chime", "Timbre", "mdi:bell-ring", NULL, NULL, K_BUTTON, CAT_NONE, 0, 0, NULL, 0 },
+	{ "assist", "Ask the assistant", "Preguntar al asistente", "mdi:microphone-message", NULL, NULL,
+	  K_BUTTON, CAT_NONE, 0, 0, NULL, 0 },
 	{ "media_speaker", "Speaker", "Altavoz", "mdi:speaker", NULL, NULL, K_MEDIA, CAT_NONE, 0, 0, NULL, 0 },
 	{ "wifi", "WiFi signal", "Señal WiFi", NULL, "dBm", "signal_strength", K_SENSOR, CAT_DIAG, SC_MEASUREMENT, 0, NULL, 0 },
 	{ "memory", "Free memory", "Memoria libre", "mdi:memory", "MB", "data_size", K_SENSOR, CAT_DIAG, SC_MEASUREMENT, 1, NULL, 0 },
@@ -1285,6 +1322,7 @@ static void on_set_done(int code, const char *out, const char *key)
 	refresh_conf_state();
 	read_fast();
 	push_states();
+	voz_changed();
 	/* Another update channel: what Home Assistant offers changes now. */
 	if (!strcmp(key, "TEST_VERSIONS")) { latest[0] = 0; check_latest(); }
 }
@@ -1346,7 +1384,7 @@ static void on_media(const uint8_t *d, size_t n)
 
 static void on_command(es_conn_t *c, unsigned type, const uint8_t *d, size_t n)
 {
-	(void)c;
+	if (voz_message(c, type, d, n)) return;
 	pb_in_t in;
 	pb_field_t f;
 	uint32_t key = 0;
@@ -1363,6 +1401,7 @@ static void on_command(es_conn_t *c, unsigned type, const uint8_t *d, size_t n)
 			else b = (int)f.v;
 		}
 	}
+	(void)b;
 	const xent_t *x = by_key(key);
 	if (in.bad || !x) return;
 
@@ -1405,6 +1444,8 @@ static void on_command(es_conn_t *c, unsigned type, const uint8_t *d, size_t n)
 			check_now();
 		} else if (!strcmp(x->obj, "chime")) {
 			speaker_play("chime", 0);
+		} else if (!strcmp(x->obj, "assist")) {
+			voz_ask();
 		}
 	} else if (type == ES_UPDATE_CMD && x->k == K_UPDATE) {
 		if (b == 1) start_update();
@@ -1457,6 +1498,7 @@ static void h_device_info(pb_t *m)
 	pb_str_force(m, 9, C.version);
 	pb_str_force(m, 12, "BurbuMara");
 	pb_str_force(m, 13, C.friendly);
+	pb_uint(m, 17, voz_features());
 }
 
 static void h_list(es_conn_t *c)
@@ -1504,6 +1546,13 @@ static const es_handlers_t HANDLERS = {
 	.states = h_states,
 	.message = on_command,
 	.save_key = h_save_key,
+	.closed = voz_closed,
+};
+
+static int may_listen(void) { return access(RUN_DIR "/standby", F_OK) != 0 && conf_on("MIC"); }
+static int wake_on(void) { return conf_on("VOICE_WAKE"); }
+static const voz_ops_t VOZ = {
+	.play = speaker_queue, .busy = speaker_busy, .may_listen = may_listen, .wake = wake_on, .log = lg,
 };
 
 /* ------------------------------------------------------------------ */
@@ -1533,24 +1582,28 @@ int main(int argc, char **argv)
 	if (es_start(&HANDLERS, C.name, C.hex, C.has_key ? C.key : NULL) != 0) return 1;
 	mdns_start(C.name, MDNS_IF);
 	set_txt();
+	voz_init(&VOZ, PCM_TAP);
 
 	time_t now = mono(), next_tick = 0, next_slow = now + SENSOR_EVERY, next_fast = 0,
 	       next_update = now + FIRST_CHECK;
 	while (!stop) {
-		struct pollfd fds[ES_MAX_CLIENTS + 4];
+		struct pollfd fds[ES_MAX_CLIENTS + 5];
 		int ne = es_poll_fds(fds, ES_MAX_CLIENTS + 1);
 		int nm_ = mdns_poll_fds(fds + ne, 1);
+		int nv = voz_poll_fds(fds + ne + nm_, 1);
 		int nj = 0;
-		if (job_fd >= 0) { fds[ne + nm_] = (struct pollfd){ .fd = job_fd, .events = POLLIN }; nj = 1; }
+		if (job_fd >= 0) { fds[ne + nm_ + nv] = (struct pollfd){ .fd = job_fd, .events = POLLIN }; nj = 1; }
 		/* A child may end at any time: check at least every 200 ms then. */
-		int pr = poll(fds, (nfds_t)(ne + nm_ + nj), job_pid ? 200 : 1000);
+		int pr = poll(fds, (nfds_t)(ne + nm_ + nv + nj), job_pid ? 200 : 1000);
 		if (pr < 0 && errno != EINTR) break;
 		if (pr > 0) {
 			es_poll_handle(fds, ne);
 			mdns_poll_handle(fds + ne, nm_);
-			if (nj && fds[ne + nm_].revents) job_read();
+			voz_poll_handle(fds + ne + nm_, nv);
+			if (nj && fds[ne + nm_ + nv].revents) job_read();
 		}
 		job_check();
+		voz_tick();
 
 		now = mono();
 		if (now >= next_tick) {

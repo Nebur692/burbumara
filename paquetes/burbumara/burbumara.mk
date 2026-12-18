@@ -25,7 +25,7 @@ endif
 # The Home Assistant agent: the ESPHome native API (src/esphome/: protobuf,
 # Noise encryption on mbedtls, the API server, mDNS), no other library.
 # The update signature checker: the release public key built in, mbedtls.
-BURBUMARA_AGENT_SRC = burbumara-agente.c esphome/api.c esphome/pb.c esphome/noise.c esphome/mdns.c
+BURBUMARA_AGENT_SRC = burbumara-agente.c esphome/api.c esphome/pb.c esphome/noise.c esphome/mdns.c esphome/voz.c
 define BURBUMARA_BUILD_CMDS
 	$(TARGET_CC) $(TARGET_CFLAGS) -Os -Wall -Wextra -Werror -I$(@D)/src \
 		-DBURBUMARA_REPO='"$(BURBUMARA_REPO)"' \

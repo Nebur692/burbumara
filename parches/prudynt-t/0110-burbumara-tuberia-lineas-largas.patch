@@ -1,0 +1,55 @@
+BurbuMara: commands to the player pipe may be longer than one read.
+
+The reader took 512 bytes at a time and split each read into lines on its
+own: a command longer than that, or one cut by the end of a read, came out
+as two broken commands. Home Assistant's URLs for an ESPHome media player
+(its ffmpeg proxy, signed media links) run past 512 bytes. What is left of
+a read now waits for the next one; a line longer than 4 KiB is dropped
+whole, never run in pieces.
+--- a/src/audio/playback/AudioOutputControl.cpp
++++ b/src/audio/playback/AudioOutputControl.cpp
+@@ -3182,6 +3182,13 @@
+       continue;
+     }
+ 
++    // BurbuMara: a command may be longer than one read (Home Assistant's
++    // URLs are), and a read may end in the middle of a line: what is left
++    // waits for the next read. A line longer than kMaxCommandLine is dropped
++    // whole, never run in pieces.
++    constexpr size_t kMaxCommandLine = 4096;
++    std::string pending;
++    bool dropping = false;
+     while (!global_shutdown_requested.load(std::memory_order_relaxed)) {
+       char buffer[512];
+       ssize_t bytes = ::read(fd, buffer, sizeof(buffer));
+@@ -3189,15 +3196,26 @@
+         break;
+       }
+ 
+-      std::string chunk(buffer, static_cast<size_t>(bytes));
+-      std::istringstream lines(chunk);
+-      std::string line;
+-      while (std::getline(lines, line)) {
++      pending.append(buffer, static_cast<size_t>(bytes));
++      size_t newline;
++      while ((newline = pending.find('\n')) != std::string::npos) {
++        std::string line = pending.substr(0, newline);
++        pending.erase(0, newline + 1);
++        if (dropping) {
++          dropping = false;
++          continue;
++        }
+         auto cleaned = trim(line);
+         if (!cleaned.empty()) {
+           handleCommand(cleaned, config.allowPlayCommands);
+         }
+       }
++      if (pending.size() > kMaxCommandLine) {
++        LOG_WARN("AudioOutputControl: command longer than "
++                 << kMaxCommandLine << " bytes ignored");
++        pending.clear();
++        dropping = true;
++      }
+     }
+ 
+     ::close(fd);

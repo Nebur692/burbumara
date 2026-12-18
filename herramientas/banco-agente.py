@@ -20,7 +20,8 @@ import sys
 import threading
 import time
 
-from aioesphomeapi import APIClient, LogLevel, MediaPlayerCommand, MediaPlayerState, UpdateCommand
+from aioesphomeapi import (APIClient, LogLevel, MediaPlayerCommand, MediaPlayerState, UpdateCommand,
+                            VoiceAssistantEventType, VoiceAssistantTimerEventType)
 from aioesphomeapi.core import InvalidEncryptionKeyAPIError, RequiresEncryptionAPIError
 from zeroconf import ServiceStateChange
 from zeroconf.asyncio import AsyncServiceBrowser, AsyncServiceInfo, AsyncZeroconf
@@ -70,6 +71,7 @@ class Camera:
                 os.mkfifo(p)
             threading.Thread(target=self._pipe, args=(p,), daemon=True).start()
         threading.Thread(target=self._meter, daemon=True).start()
+        threading.Thread(target=self._tap, daemon=True).start()
 
     def path(self, *p):
         return os.path.join(self.root, *p)
@@ -94,6 +96,30 @@ class Camera:
             c.recv(64)
             c.sendall(self.metrics.encode())
             c.close()
+
+    def _tap(self):
+        # prudynt's PCM tap: a FIFO it writes 20 ms of 16 kHz audio into
+        # while someone reads it, and drops otherwise.
+        path = self.path("audio_in.pcm")
+        if not os.path.exists(path):
+            os.mkfifo(path)
+        frame = b"\x10\x00\xf0\xff" * 160
+        fd = -1
+        while True:
+            if fd < 0:
+                try:
+                    fd = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
+                except OSError:
+                    time.sleep(0.02)
+                    continue
+            try:
+                os.write(fd, frame)
+            except BlockingIOError:
+                pass
+            except OSError:
+                os.close(fd)
+                fd = -1
+            time.sleep(0.02)
 
     def played(self):
         return read(self.path("played")).splitlines()
@@ -183,7 +209,7 @@ async def main():
         kinds[type(e).__name__] = kinds.get(type(e).__name__, 0) + 1
     # 14 settings less 2 this board lacks (IR level, status LED) and 2 the
     # media player stands for (speaker switch, speaker volume), and 16 more.
-    check(f"entities: 28 ({len(ha.ents)})", len(ha.ents) == 28)
+    check(f"entities: 30 ({len(ha.ents)})", len(ha.ents) == 30)
     check("entities: no IR level, no LED here", "ir_level" not in ha.ents and "status_led" not in ha.ents)
     check("entities: speaker is a media player", type(ha.ents["media_speaker"]).__name__ == "MediaPlayerInfo"
           and "speaker" not in ha.ents and "spk_vol" not in ha.ents and "play" not in ha.ents)
@@ -339,6 +365,106 @@ async def main():
           and ha.full("firmware").release_url.endswith("/releases/tag/v0.5.0"))
     ha.c.switch_command(ha.key("test_versions"), False)
     check("test versions OFF: stable again", await until(lambda: ha.full("firmware").latest_version == "0.4.0"))
+
+    # 5b. The voice assistant: an Assist satellite, as Home Assistant runs it.
+    check("voice: satellite features", ha.info.voice_assistant_feature_flags == 61)
+    cfg = await ha.c.get_voice_assistant_configuration(5)
+    check("voice: no wake word on the camera itself", cfg.max_active_wake_words == 0 and not cfg.available_wake_words)
+    runs, audio, stops = [], [], []
+
+    async def on_start(conversation_id, flags, audio_settings, wake_word_phrase):
+        runs.append((conversation_id, flags))
+        return 0                                  # 0: the audio comes over the API
+
+    async def on_audio(data, data2=b""):         # Home Assistant's handler takes a second channel
+        audio.append(len(data))
+
+    async def on_stop(abort):
+        stops.append(abort)
+
+    unsub = ha.c.subscribe_voice_assistant(handle_start=on_start, handle_stop=on_stop, handle_audio=on_audio)
+    await asyncio.sleep(0.5)
+    check("voice: quiet until asked (wake word off)", not runs)
+    ha.c.button_command(ha.key("assist"))
+    check("voice: the button starts a run, no wake word", await until(lambda: runs, 5) and runs[-1][1] == 1)
+    flows = await until(lambda: len(audio) >= 5, 5)
+    check(f"voice: microphone audio flows, 1 KiB at a time ({audio[:8]})", flows and set(audio[:5]) == {1024})
+    ev = VoiceAssistantEventType
+    ha.c.send_voice_assistant_event(ev.VOICE_ASSISTANT_RUN_START, {})
+    ha.c.send_voice_assistant_event(ev.VOICE_ASSISTANT_STT_VAD_END, {})
+    await asyncio.sleep(0.5)
+    n = len(audio)
+    await asyncio.sleep(0.5)
+    check("voice: speech ended, microphone stops", len(audio) == n)
+    ha.c.send_voice_assistant_event(ev.VOICE_ASSISTANT_STT_END, {"text": "qué hora es"})
+    ha.c.send_voice_assistant_event(ev.VOICE_ASSISTANT_INTENT_END, {"conversation_id": "conv-1", "continue_conversation": "0"})
+    ha.c.send_voice_assistant_event(ev.VOICE_ASSISTANT_TTS_END, {"url": "http://ha.local/api/tts_proxy/hora.mp3"})
+    ha.c.send_voice_assistant_event(ev.VOICE_ASSISTANT_RUN_END, {})
+    check("voice: the answer plays", await until(lambda: "PLAY url=http://ha.local/api/tts_proxy/hora.mp3" in en.played(), 5))
+    en.metrics = en.metrics.replace("speaker_active 0", "speaker_active 1")
+    await asyncio.sleep(1.5)
+    en.metrics = en.metrics.replace("speaker_active 1", "speaker_active 0")
+    await asyncio.sleep(4)
+    check("voice: no new run after a plain answer", len(runs) == 1)
+    ha.c.button_command(ha.key("assist"))
+    check("voice: the conversation goes on (its id)", await until(lambda: len(runs) == 2, 5) and runs[-1][0] == "conv-1")
+    ha.c.send_voice_assistant_event(ev.VOICE_ASSISTANT_STT_VAD_END, {})
+    ha.c.send_voice_assistant_event(ev.VOICE_ASSISTANT_INTENT_END, {"conversation_id": "conv-1", "continue_conversation": "1"})
+    ha.c.send_voice_assistant_event(ev.VOICE_ASSISTANT_TTS_END, {"url": "http://ha.local/api/tts_proxy/que.mp3"})
+    ha.c.send_voice_assistant_event(ev.VOICE_ASSISTANT_RUN_END, {})
+    check("voice: a question back is played", await until(lambda: "PLAY url=http://ha.local/api/tts_proxy/que.mp3" in en.played(), 5))
+    check("voice: ... and it listens again", await until(lambda: len(runs) == 3, 30) and runs[-1][1] == 1)
+    ha.c.send_voice_assistant_event(ev.VOICE_ASSISTANT_RUN_END, {})
+    # The wake word: Home Assistant listens; without an engine it says so.
+    ha.c.switch_command(ha.key("wake_word"), True)
+    check("voice: wake word switch on", await until(lambda: ha.st("wake_word") is True) and "VOICE_WAKE=on" in en.conf())
+    check("voice: listens for the wake word", await until(lambda: len(runs) == 4, 10) and runs[-1][1] == 3)
+    ha.c.send_voice_assistant_event(ev.VOICE_ASSISTANT_ERROR, {"code": "wake-engine-missing", "message": "no engine"})
+    await asyncio.sleep(4)
+    check("voice: no wake word engine, no loop", len(runs) == 4)
+    ha.c.switch_command(ha.key("wake_word"), False)
+    await until(lambda: ha.st("wake_word") is False)
+    # Announcements: the chime first, then the message, then "done".
+    n = len(en.played())
+    task = asyncio.ensure_future(ha.c.send_voice_assistant_announcement_await_response(
+        "http://ha.local/api/tts_proxy/aviso.mp3", 30, text="Hay alguien en la puerta",
+        preannounce_media_id="http://ha.local/static/ding.mp3", start_conversation=True))
+    check("announce: the chime plays first", await until(lambda: "PLAY url=http://ha.local/static/ding.mp3" in en.played()[n:], 5)
+          and "PLAY url=http://ha.local/api/tts_proxy/aviso.mp3" not in en.played()[n:])
+    await asyncio.sleep(1)
+    en.metrics = en.metrics.replace("speaker_active 0", "speaker_active 1")
+    await asyncio.sleep(1.5)
+    en.metrics = en.metrics.replace("speaker_active 1", "speaker_active 0")
+    check("announce: then the message", await until(lambda: "PLAY url=http://ha.local/api/tts_proxy/aviso.mp3" in en.played()[n:], 8))
+    en.metrics = en.metrics.replace("speaker_active 0", "speaker_active 1")
+    await asyncio.sleep(1.5)
+    en.metrics = en.metrics.replace("speaker_active 1", "speaker_active 0")
+    done = await asyncio.wait_for(task, 15)
+    check("announce: finished, told", done.success is True)
+    check("announce: it asked, so it listens", await until(lambda: len(runs) == 5, 10) and runs[-1][1] == 1)
+    ha.c.send_voice_assistant_event(ev.VOICE_ASSISTANT_RUN_END, {})
+    # Timers: the chime when one ends.
+    n = len(en.played())
+    ha.c.send_voice_assistant_timer_event(VoiceAssistantTimerEventType.VOICE_ASSISTANT_TIMER_FINISHED, "t1", "pasta", 600, 0, False)
+    check("timer: finished, the chime", await until(lambda: any("timbre.wav" in l for l in en.played()[n:]), 5))
+    # Standby: it stops listening and does not start.
+    n_audio = len(audio)
+    ha.c.button_command(ha.key("assist"))
+    # Listening for real (audio flowing) before the camera goes to standby.
+    listening = await until(lambda: len(runs) == 6, 5) and await until(lambda: len(audio) > n_audio + 3, 5)
+    ha.c.switch_command(ha.key("camera"), False)
+    standby = await until(lambda: ha.st("mode") == "Standby", 10)
+    await asyncio.sleep(1.5)
+    n = len(audio)
+    await asyncio.sleep(1)
+    check(f"voice: standby ends the run (listening {listening}, standby {standby}, audio after {len(audio) - n})",
+          listening and standby and len(audio) == n)
+    ha.c.button_command(ha.key("assist"))
+    await asyncio.sleep(2)
+    check(f"voice: standby, the button does nothing ({len(runs)} runs: {runs[5:]})", len(runs) == 6)
+    ha.c.switch_command(ha.key("camera"), True)
+    await until(lambda: ha.st("camera") is True)
+    unsub()
 
     # 6. Logs: Home Assistant follows them.
     await ha.close()
