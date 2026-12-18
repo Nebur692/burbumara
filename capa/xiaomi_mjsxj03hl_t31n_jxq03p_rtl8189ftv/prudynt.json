@@ -9,7 +9,8 @@
     "mic_agc_target_level_dbfs": 10,
     "mic_agc_compression_gain_db": 20,
     "spk_enabled": true,
-    "tap_enabled": true
+    "tap_enabled": true,
+    "tap_path": "/run/prudynt/audio_mic.pcm"
   },
   "http": {
     "enabled": false,

@@ -188,7 +188,8 @@ def main():
     got = until(lambda: [l for l in cam.played()[n:] if l.startswith("PLAY url=")], 20)
     check("media: played through Home Assistant", bool(got))
     if got:
-        check("media: Home Assistant's long URL arrives whole", "/api/esphome/ffmpeg_proxy/" in got[0] or "ding.mp3" in got[0])
+        # Converted for the camera: Home Assistant's ffmpeg proxy, to Ogg Opus.
+        check("media: through Home Assistant's ffmpeg proxy, as Opus", "/api/esphome/ffmpeg_proxy/" in got[0] and got[0].endswith(".opus"))
 
     # The agent restarts: Home Assistant comes back with the key.
     cam.stop()

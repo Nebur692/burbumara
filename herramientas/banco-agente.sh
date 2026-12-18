@@ -56,7 +56,7 @@ camera() {
 		-DMODE_FILE="\"$R/run/thingino/daynight_mode\"" -DWIFI_IF='"lo"' -DMDNS_IF='"eth0"' -DMDNS_LOOP=1 \
 		-DWIRELESS_FILE="\"$R/wireless\"" -DSD_BLOCK="\"$R/sdblock\"" \
 		-DLATEST_URL="\"file://$R/latest.json\"" -DREBOOT_CMD="\"$R/reboot\"" -DFIRST_CHECK=1 \
-		-DPLAY_FIFO="\"$R/play\"" -DPLAY_CTRL="\"$R/playctl\"" -DCHIME_FILE="\"$R/timbre.wav\"" -DPCM_TAP="\"$R/audio_in.pcm\"" \
+		-DPLAY_FIFO="\"$R/play\"" -DPLAY_CTRL="\"$R/playctl\"" -DCHIME_FILE="\"$R/timbre.wav\"" -DPCM_TAP="\"$R/audio_mic.pcm\"" \
 		-DLATEST_TEST_URL="\"file://$R/latest-test.json\"" -DRELEASE_BASE="\"https://rel.test/v\"" \
 		-lmbedcrypto -lm || { echo "FAIL  build (gcc -Wall -Wextra -Werror)"; exit 1; }
 }

@@ -123,7 +123,7 @@
 #define PLAY_CTRL     "/run/prudynt/audio_out_ctrl"   /* prudynt: STOP */
 #endif
 #ifndef PCM_TAP
-#define PCM_TAP       "/run/prudynt/audio_in.pcm"     /* prudynt: the microphone, 16 kHz */
+#define PCM_TAP       "/run/prudynt/audio_mic.pcm"    /* prudynt: the microphone, 16 kHz (tap_path) */
 #endif
 #ifndef CHIME_FILE
 #define CHIME_FILE    "/usr/share/burbumara/timbre.wav"
@@ -1195,10 +1195,12 @@ static unsigned list_msg(const xent_t *x, pb_t *m)
 		break;
 	case K_MEDIA: {
 		/* What Home Assistant converts its audio to for this speaker:
-		 * MP3, 16 kHz mono, prudynt's output rate. */
+		 * Ogg Opus, 48 kHz mono. prudynt plays a URL as a stream, and of
+		 * the formats it streams these images build Opus alone (MP3 is
+		 * not streamed: measured on both cameras, 18-12-2026). */
 		for (unsigned purpose = 0; purpose < 2; purpose++) {
 			pb_t f = {0};
-			pb_str(&f, 1, "mp3"); pb_uint(&f, 2, 16000); pb_uint(&f, 3, 1); pb_uint(&f, 4, purpose);
+			pb_str(&f, 1, "opus"); pb_uint(&f, 2, 48000); pb_uint(&f, 3, 1); pb_uint(&f, 4, purpose);
 			pb_msg(m, 9, &f);
 			pb_free(&f);
 		}
@@ -1291,7 +1293,9 @@ static unsigned state_msg(const xent_t *x, pb_t *m)
 		return ES_UPDATE_STATE;
 	}
 	if (x->k == K_MEDIA) {
-		pb_uint(m, 2, (uint64_t)(FA.standby ? MP_OFF : mp_state));
+		/* An announcement is told as playing: Home Assistant 2026.12.2
+		 * does not know ANNOUNCING and drops the whole state (KeyError). */
+		pb_uint(m, 2, (uint64_t)(FA.standby ? MP_OFF : mp_state == MP_ANNOUNCING ? MP_PLAYING : mp_state));
 		pb_float(m, 3, (float)spk_volume());
 		pb_bool(m, 4, !conf_on("SPEAKER"));
 		return ES_MEDIA_PLAYER_STATE;

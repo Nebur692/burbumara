@@ -100,7 +100,7 @@ class Camera:
     def _tap(self):
         # prudynt's PCM tap: a FIFO it writes 20 ms of 16 kHz audio into
         # while someone reads it, and drops otherwise.
-        path = self.path("audio_in.pcm")
+        path = self.path("audio_mic.pcm")
         if not os.path.exists(path):
             os.mkfifo(path)
         frame = b"\x10\x00\xf0\xff" * 160
@@ -218,8 +218,10 @@ async def main():
     check("entities: speaker is a media player", type(ha.ents["media_speaker"]).__name__ == "MediaPlayerInfo"
           and "speaker" not in ha.ents and "spk_vol" not in ha.ents and "play" not in ha.ents)
     mp = ha.ents["media_speaker"]
-    check("media player: MP3 16 kHz mono, announce", [(f.format, f.sample_rate, f.num_channels) for f in mp.supported_formats]
-          == [("mp3", 16000, 1), ("mp3", 16000, 1)] and mp.feature_flags & 1048576 and mp.feature_flags & 512)
+    # prudynt streams a URL, and of what it streams these images build Opus
+    # alone: MP3 was refused on both cameras (18-12-2026).
+    check("media player: Ogg Opus 48 kHz mono, announce", [(f.format, f.sample_rate, f.num_channels) for f in mp.supported_formats]
+          == [("opus", 48000, 1), ("opus", 48000, 1)] and mp.feature_flags & 1048576 and mp.feature_flags & 512)
     check("entities: English names", ha.ents["camera"].name == "Camera" and ha.ents["daynight"].name == "Day/night")
     rp = ha.ents["root_pass"]
     check("root box: a password text, no state", type(rp).__name__ == "TextInfo" and rp.mode == 1 and rp.min_length == 8
@@ -294,8 +296,9 @@ async def main():
     check("talk: OFF again", ha.st("talk") is False)
     long_url = "https://ha.local/api/media?authSig=" + "x" * 1500
     ha.c.media_player_command(ha.key("media_speaker"), media_url=long_url, announcement=True)
-    check("media: 1.5 KB URL, announcing", await until(lambda: f"PLAY url={long_url}" in en.played(), 5)
-          and await until(lambda: ha.st("media_speaker") == MediaPlayerState.ANNOUNCING, 5))
+    # Told as playing: Home Assistant 2026.12.2 drops a state of ANNOUNCING.
+    check("media: 1.5 KB URL, an announcement told as playing", await until(lambda: f"PLAY url={long_url}" in en.played(), 5)
+          and await until(lambda: ha.st("media_speaker") == MediaPlayerState.PLAYING, 5))
     n = len(en.played())
     for bad in ("http://ha.local/a.mp3 vol=100", "ftp://ha.local/a.mp3", "http://ha.local/a.mp3\nSTOP",
                 "https://ha.local/" + "y" * 2100):
