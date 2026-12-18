@@ -502,31 +502,15 @@ static int metric(const char *text, const char *name, int stream)
 /* nl80211's numbers (linux/nl80211.h, a stable kernel ABI; not every
  * toolchain ships that header). */
 #define NL80211_CMD_GET_STATION 17
+#define NL80211_CMD_GET_SCAN    32
 #define NL80211_ATTR_IFINDEX     3
+#define NL80211_ATTR_MAC         6
 #define NL80211_ATTR_STA_INFO   21
+#define NL80211_ATTR_BSS        47
 #define NL80211_STA_INFO_SIGNAL  7
-
-/* One generic netlink request with one attribute. */
-static int genl_send(int s, unsigned short type, unsigned short flags, unsigned char cmd,
-	unsigned short atype, const void *adata, unsigned short alen)
-{
-	char m[128];
-	memset(m, 0, sizeof m);
-	struct nlmsghdr *h = (struct nlmsghdr *)m;
-	struct genlmsghdr *g = (struct genlmsghdr *)NLMSG_DATA(h);
-	struct nlattr *a = (struct nlattr *)((char *)g + GENL_HDRLEN);
-	if (NLMSG_LENGTH(GENL_HDRLEN + NLA_HDRLEN + NLA_ALIGN(alen)) > sizeof m) return -1;
-	g->cmd = cmd;
-	g->version = 1;
-	a->nla_type = atype;
-	a->nla_len = NLA_HDRLEN + alen;
-	memcpy((char *)a + NLA_HDRLEN, adata, alen);
-	h->nlmsg_len = NLMSG_LENGTH(GENL_HDRLEN + NLA_HDRLEN + NLA_ALIGN(alen));
-	h->nlmsg_type = type;
-	h->nlmsg_flags = NLM_F_REQUEST | flags;
-	h->nlmsg_seq = 1;
-	return send(s, m, h->nlmsg_len, 0) == (ssize_t)h->nlmsg_len ? 0 : -1;
-}
+#define NL80211_BSS_BSSID        1
+#define NL80211_BSS_SIGNAL_MBM   7
+#define NL80211_BSS_STATUS       9
 
 /* The attribute "type" among the ones in [p, p+len), or NULL. */
 static const struct nlattr *nla_find(const char *p, int len, unsigned short type)
@@ -540,10 +524,100 @@ static const struct nlattr *nla_find(const char *p, int len, unsigned short type
 	}
 	return NULL;
 }
+#define NLA_IN(a) ((const char *)(a) + NLA_HDRLEN)
+#define NLA_INLEN(a) ((int)(a)->nla_len - NLA_HDRLEN)
 
-/* The access point's signal as the kernel keeps it, dBm (what iw and
- * wpa_cli show), asked through nl80211: the MJSXJ02HL's kernel has no
- * wireless extensions at all. 1 and the value, or 0. */
+/* One generic netlink request, with up to two attributes, and its answer:
+ * every message of it goes to "each" (its attributes), until the kernel's
+ * end, error or acknowledgement. Answers to another request (another
+ * sequence number) are left aside. 0 on a good end, -1 otherwise. */
+static unsigned nl_seq;
+static int genl_talk(int s, unsigned short type, unsigned short flags, unsigned char cmd,
+	unsigned short t1, const void *d1, unsigned short l1,
+	unsigned short t2, const void *d2, unsigned short l2,
+	void (*each)(const char *attrs, int len, void *ctx), void *ctx)
+{
+	char m[128] __attribute__((aligned(4)));
+	memset(m, 0, sizeof m);
+	struct nlmsghdr *h = (struct nlmsghdr *)m;
+	struct genlmsghdr *g = (struct genlmsghdr *)NLMSG_DATA(h);
+	char *p = (char *)g + GENL_HDRLEN;
+	g->cmd = cmd;
+	g->version = 1;
+	const void *d[2] = { d1, d2 };
+	unsigned short t[2] = { t1, t2 }, l[2] = { l1, l2 };
+	for (int i = 0; i < 2 && t[i]; i++) {
+		if (p + NLA_HDRLEN + NLA_ALIGN(l[i]) > m + sizeof m) return -1;
+		struct nlattr *a = (struct nlattr *)p;
+		a->nla_type = t[i];
+		a->nla_len = NLA_HDRLEN + l[i];
+		memcpy(p + NLA_HDRLEN, d[i], l[i]);
+		p += NLA_ALIGN(a->nla_len);
+	}
+	h->nlmsg_len = p - m;
+	h->nlmsg_type = type;
+	h->nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK | flags;
+	h->nlmsg_seq = ++nl_seq;
+	if (send(s, m, h->nlmsg_len, 0) != (ssize_t)h->nlmsg_len) return -1;
+
+	static char r[16384] __attribute__((aligned(4)));
+	for (int k = 0; k < 64; k++) {
+		int n = recv(s, r, sizeof r, 0);
+		if (n <= 0) return -1;
+		for (struct nlmsghdr *q = (struct nlmsghdr *)r; NLMSG_OK(q, n); q = NLMSG_NEXT(q, n)) {
+			if (q->nlmsg_seq != nl_seq) continue;
+			if (q->nlmsg_type == NLMSG_DONE) return 0;
+			if (q->nlmsg_type == NLMSG_ERROR)
+				return ((struct nlmsgerr *)NLMSG_DATA(q))->error == 0 ? 0 : -1;
+			if (q->nlmsg_type == type && each && q->nlmsg_len >= NLMSG_LENGTH(GENL_HDRLEN))
+				each((char *)NLMSG_DATA(q) + GENL_HDRLEN, q->nlmsg_len - NLMSG_LENGTH(GENL_HDRLEN), ctx);
+		}
+	}
+	return -1;
+}
+
+struct wifi_ap { unsigned short fam; int have, mbm, sta, dbm; unsigned char bssid[6]; };
+
+static void nl_family(const char *p, int len, void *ctx)
+{
+	const struct nlattr *a = nla_find(p, len, CTRL_ATTR_FAMILY_ID);
+	if (a && NLA_INLEN(a) >= 2) memcpy(&((struct wifi_ap *)ctx)->fam, NLA_IN(a), 2);
+}
+
+/* A network the scan list holds; the one with a status is the one we are on. */
+static void nl_bss(const char *p, int len, void *ctx)
+{
+	struct wifi_ap *w = ctx;
+	const struct nlattr *b = nla_find(p, len, NL80211_ATTR_BSS);
+	if (!b || w->have) return;
+	const struct nlattr *st = nla_find(NLA_IN(b), NLA_INLEN(b), NL80211_BSS_STATUS);
+	const struct nlattr *id = nla_find(NLA_IN(b), NLA_INLEN(b), NL80211_BSS_BSSID);
+	const struct nlattr *sg = nla_find(NLA_IN(b), NLA_INLEN(b), NL80211_BSS_SIGNAL_MBM);
+	if (!st || !id || NLA_INLEN(id) < 6) return;
+	memcpy(w->bssid, NLA_IN(id), 6);
+	w->have = 1;
+	if (sg && NLA_INLEN(sg) >= 4) memcpy(&w->mbm, NLA_IN(sg), 4);
+}
+
+static void nl_station(const char *p, int len, void *ctx)
+{
+	struct wifi_ap *w = ctx;
+	const struct nlattr *si = nla_find(p, len, NL80211_ATTR_STA_INFO);
+	const struct nlattr *sg = si ? nla_find(NLA_IN(si), NLA_INLEN(si), NL80211_STA_INFO_SIGNAL) : NULL;
+	if (sg && NLA_INLEN(sg) >= 1) {
+		w->dbm = (signed char)*NLA_IN(sg);
+		w->sta = 1;
+	}
+}
+
+/* The access point's signal, dBm, asked through nl80211 (the MJSXJ02HL's
+ * kernel has no wireless extensions at all). The Realtek drivers list no
+ * station in a dump: the access point comes from the scan list (the network
+ * with a status), and then its station by its MAC address, the signal right
+ * now (what iw and wpa_cli show); the scan list's own signal, from the last
+ * beacons, if that fails. Measured 18-12-2026 on both cameras: an empty
+ * station dump, scan list -36/-52 dBm, station -33/-53 dBm. 1 and the
+ * value, or 0. */
 static int wifi_nl80211(int *dbm)
 {
 	unsigned ifi = if_nametoindex(WIFI_IF);
@@ -552,44 +626,18 @@ static int wifi_nl80211(int *dbm)
 	if (s < 0) return 0;
 	struct timeval tv = { 1, 0 };
 	setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-	static char r[16384] __attribute__((aligned(4)));
-	int fam = 0, found = 0, done = 0;
-	/* 1. nl80211's family number. */
-	if (genl_send(s, GENL_ID_CTRL, 0, CTRL_CMD_GETFAMILY, CTRL_ATTR_FAMILY_NAME, "nl80211", 8) == 0) {
-		int n = recv(s, r, sizeof r, 0);
-		struct nlmsghdr *h = (struct nlmsghdr *)r;
-		if (n > 0 && NLMSG_OK(h, n) && h->nlmsg_type == GENL_ID_CTRL) {
-			const struct nlattr *a = nla_find((char *)NLMSG_DATA(h) + GENL_HDRLEN,
-				h->nlmsg_len - NLMSG_LENGTH(GENL_HDRLEN), CTRL_ATTR_FAMILY_ID);
-			if (a && a->nla_len >= NLA_HDRLEN + 2) {
-				unsigned short id;
-				memcpy(&id, (const char *)a + NLA_HDRLEN, 2);
-				fam = id;
-			}
-		}
-	}
-	/* 2. The stations of this interface: for a client, its access point. */
-	if (fam && genl_send(s, fam, NLM_F_DUMP, NL80211_CMD_GET_STATION, NL80211_ATTR_IFINDEX, &ifi, 4) == 0) {
-		for (int k = 0; k < 16 && !done; k++) {
-			int n = recv(s, r, sizeof r, 0);
-			if (n <= 0) break;
-			for (struct nlmsghdr *h = (struct nlmsghdr *)r; NLMSG_OK(h, n); h = NLMSG_NEXT(h, n)) {
-				if (h->nlmsg_type == NLMSG_DONE || h->nlmsg_type == NLMSG_ERROR) { done = 1; break; }
-				if (found || h->nlmsg_type != fam) continue;
-				const struct nlattr *si = nla_find((char *)NLMSG_DATA(h) + GENL_HDRLEN,
-					h->nlmsg_len - NLMSG_LENGTH(GENL_HDRLEN), NL80211_ATTR_STA_INFO);
-				if (!si) continue;
-				const struct nlattr *sg = nla_find((const char *)si + NLA_HDRLEN,
-					si->nla_len - NLA_HDRLEN, NL80211_STA_INFO_SIGNAL);
-				if (sg && sg->nla_len >= NLA_HDRLEN + 1) {
-					*dbm = (signed char)*((const char *)sg + NLA_HDRLEN);
-					found = 1;
-				}
-			}
-		}
-	}
+	struct wifi_ap w;
+	memset(&w, 0, sizeof w);
+	if (genl_talk(s, GENL_ID_CTRL, 0, CTRL_CMD_GETFAMILY, CTRL_ATTR_FAMILY_NAME, "nl80211", 8,
+			0, NULL, 0, nl_family, &w) == 0 && w.fam &&
+	    genl_talk(s, w.fam, NLM_F_DUMP, NL80211_CMD_GET_SCAN, NL80211_ATTR_IFINDEX, &ifi, 4,
+			0, NULL, 0, nl_bss, &w) == 0 && w.have)
+		genl_talk(s, w.fam, 0, NL80211_CMD_GET_STATION, NL80211_ATTR_IFINDEX, &ifi, 4,
+			NL80211_ATTR_MAC, w.bssid, 6, nl_station, &w);
 	close(s);
-	return found && *dbm < 0;
+	if (w.sta && w.dbm < 0) { *dbm = w.dbm; return 1; }
+	if (w.have && w.mbm < 0) { *dbm = (w.mbm - 50) / 100; return 1; }
+	return 0;
 }
 
 /* WiFi signal, dBm. nl80211 first; else the wireless extensions'
