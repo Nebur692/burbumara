@@ -375,14 +375,15 @@ static void load_identity(void)
 /* Entities                                                            */
 
 enum kind { SWITCH, SELECT, NUMBER, TEXT };
+#define SEL_MAX 5                      /* options of a select, at most */
 
 typedef struct {
 	const char *obj, *en, *es, *key, *icon;
 	enum kind kind;
 	int invert;                    /* switch: shown ON when the setting is off */
 	int optional;                  /* only if "state" prints it: a part not every camera has */
-	const char *values[4];         /* select: what burbumara-conf takes   */
-	const char *lab_en[4], *lab_es[4];
+	const char *values[SEL_MAX];   /* select: what burbumara-conf takes   */
+	const char *lab_en[SEL_MAX], *lab_es[SEL_MAX];
 	int min, max;                  /* number; text: length */
 } ent_t;
 
@@ -418,6 +419,13 @@ static const ent_t ENTS[] = {
 	 * until wanted (it streams the microphone to Home Assistant). */
 	{ E("wake_word", "Listen for the wake word", "Escuchar la palabra de activación", "VOICE_WAKE",
 	    "mdi:account-voice", SWITCH) },
+	/* Home Assistant's noise suppression (speex) on what the assistant
+	 * hears, before the wake word and speech to text: for a camera in a
+	 * noisy place (fans). Frigate's audio is not touched. */
+	{ E("voice_ns", "Assistant noise reduction", "Reducción de ruido del asistente", "VOICE_NS",
+	    "mdi:waveform", SELECT),
+	  .values = { "0", "1", "2", "3", "4" }, .lab_en = { "Off", "Low", "Medium", "High", "Very high" },
+	  .lab_es = { "Apagada", "Baja", "Media", "Alta", "Muy alta" } },
 	/* Write only: Home Assistant never gets it back (no state). */
 	{ E("root_pass", "Root password", "Contraseña de root", "ROOT_PASS", "mdi:form-textbox-password", TEXT),
 	  .min = 8, .max = 63 },
@@ -1163,7 +1171,7 @@ static unsigned list_msg(const xent_t *x, pb_t *m)
 		break;
 	case K_SELECT:
 		pb_str(m, 5, x->icon);
-		for (int k = 0; k < 4 && x->set->values[k]; k++) pb_str_force(m, 6, lab(x->set, k));
+		for (int k = 0; k < SEL_MAX && x->set->values[k]; k++) pb_str_force(m, 6, lab(x->set, k));
 		pb_uint(m, 8, (uint64_t)x->cat);
 		break;
 	case K_NUMBER:
@@ -1245,7 +1253,7 @@ static unsigned state_msg(const xent_t *x, pb_t *m)
 		}
 		case K_SELECT: {
 			const char *l = NULL;
-			for (int k = 0; have && k < 4 && e->values[k]; k++)
+			for (int k = 0; have && k < SEL_MAX && e->values[k]; k++)
 				if (!strcmp(v, e->values[k])) l = lab(e, k);
 			if (l) pb_str(m, 2, l); else pb_bool(m, 3, 1);
 			return ES_SELECT_STATE;
@@ -1425,7 +1433,7 @@ static void on_command(es_conn_t *c, unsigned type, const uint8_t *d, size_t n)
 		if (x->set->invert) on = !on;
 		conf_set(x->set->key, on ? "on" : "off", 0);
 	} else if (type == ES_SELECT_CMD && x->k == K_SELECT) {
-		for (int k = 0; k < 4 && x->set->values[k]; k++)
+		for (int k = 0; k < SEL_MAX && x->set->values[k]; k++)
 			if (!strcmp(s, lab(x->set, k))) conf_set(x->set->key, x->set->values[k], 0);
 	} else if (type == ES_NUMBER_CMD && x->k == K_NUMBER && have_val && isfinite(num)) {
 		long v = lroundf(num);
@@ -1565,10 +1573,22 @@ static const es_handlers_t HANDLERS = {
 	.closed = voz_closed,
 };
 
-static int may_listen(void) { return access(RUN_DIR "/standby", F_OK) != 0 && conf_on("MIC"); }
+/* The camera may listen: awake, microphone on, and prudynt's tap there (it
+ * is not yet right after boot: asking then only made runs that failed). */
+static int may_listen(void)
+{
+	return access(RUN_DIR "/standby", F_OK) != 0 && conf_on("MIC") && access(PCM_TAP, F_OK) == 0;
+}
+static int noise_level(void)
+{
+	char v[8];
+	int n = kv_get(conf_state, "VOICE_NS", v, sizeof v) ? atoi(v) : 0;
+	return n < 0 ? 0 : n > 4 ? 4 : n;
+}
 static int wake_on(void) { return conf_on("VOICE_WAKE"); }
 static const voz_ops_t VOZ = {
-	.play = speaker_queue, .busy = speaker_busy, .may_listen = may_listen, .wake = wake_on, .log = lg,
+	.play = speaker_queue, .busy = speaker_busy, .may_listen = may_listen, .wake = wake_on,
+	.noise = noise_level, .log = lg,
 };
 
 /* ------------------------------------------------------------------ */

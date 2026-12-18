@@ -114,6 +114,11 @@ check "api key: 5 bad keys refused"      '[ "$(grep -c "E-ajuste" "$R/out")" = 5
 check "api key: hidden when redacted"    'run "$R" burbumara-conf redacted "$R/etc/burbumara.conf"; grep -q "^API_KEY=(saved in the camera)" "$R/out" && ! grep -qF "$K" "$R/out"'
 run "$R" "printf '\n' | burbumara-conf set API_KEY -"
 check "api key: cleared"                 '! grep -q "^API_KEY=" "$R/etc/burbumara.conf"'
+# The assistant's noise reduction: 0 to 4, nothing else.
+run "$R" burbumara-conf set VOICE_NS 3
+check "voice ns: 3 kept"                 'grep -qx "VOICE_NS=3" "$R/etc/burbumara.conf"'
+: >"$R/out"; run "$R" burbumara-conf set VOICE_NS 5; run "$R" burbumara-conf set VOICE_NS alta
+check "voice ns: 5 and alta refused"     '[ "$(grep -c "E-ajuste" "$R/out")" = 2 ] && grep -qx "VOICE_NS=3" "$R/etc/burbumara.conf"'
 
 # 7. The file is data, not code: a command in a value is never run.
 mkroot inject; R=$BASE/inject

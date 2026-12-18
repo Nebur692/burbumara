@@ -154,8 +154,9 @@ static void request(int start, uint32_t flags)
 	if (start) {
 		if (conv_id[0] && now_s() - conv_at < CONV_KEEP) pb_str(&m, 2, conv_id);
 		pb_uint(&m, 3, flags);
-		/* The camera's own chain already cleaned and levelled the voice. */
-		pb_uint(&a, 1, 0);
+		/* The camera's own chain already levelled the voice; Home
+		 * Assistant's noise suppression as the user set it (fans). */
+		pb_uint(&a, 1, (uint64_t)O->noise());
 		pb_uint(&a, 2, 0);
 		pb_float(&a, 3, 1.0f);
 		pb_msg(&m, 4, &a);
@@ -287,7 +288,8 @@ static void on_event(const uint8_t *d, size_t n)
 		if (wake_run && !heard && now_s() - run_at < 3) {
 			int wait = quick_ends < 5 ? 1 << quick_ends : 30;
 			quick_ends++;
-			backoff_until = now_s() + wait;
+			/* Never shorter than a wait already set (an error's). */
+			if (now_s() + wait > backoff_until) backoff_until = now_s() + wait;
 			if (quick_ends == 3)
 				O->log(LOG_WARNING, "E-voz: Home Assistant ends the wake word runs at once; waiting between them");
 		} else if (wake_run) {

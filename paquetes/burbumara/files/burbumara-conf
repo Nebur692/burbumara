@@ -66,7 +66,7 @@ SD_DONE=/etc/burbumara-sd.applied
 REBOOT=/sbin/reboot
 HOSTNAME_CMD=/bin/hostname
 # The settings Home Assistant may change with "set".
-SETTABLE=" STANDBY DAYNIGHT IR_LEDS IR_LEVEL STATUS_LED FLIP MAINS_HZ CODEC_CH0 DETECT_RES MIC MIC_VOL SPEAKER SPK_VOL IPV6 ROOT_PASS TEST_VERSIONS API_KEY VOICE_WAKE "
+SETTABLE=" STANDBY DAYNIGHT IR_LEDS IR_LEVEL STATUS_LED FLIP MAINS_HZ CODEC_CH0 DETECT_RES MIC MIC_VOL SPEAKER SPK_VOL IPV6 ROOT_PASS TEST_VERSIONS API_KEY VOICE_WAKE VOICE_NS "
 CHPASSWD=/usr/sbin/chpasswd
 IPV6_CONF=/proc/sys/net/ipv6/conf
 # The board's parts (HiSilicon: the camera's placa.conf); a setting for a part
@@ -252,6 +252,10 @@ apply_key() {
 		o=$(onoff "$v"); [ -n "$o" ] || { bad "VOICE_WAKE must be on or off"; return 1; }
 		save VOICE_WAKE "$o"
 		log "wake word listening $o" ;;
+	VOICE_NS) # Home Assistant's noise suppression on the assistant's audio,
+		# 0 (off, default) to 4: for a camera in a noisy place.
+		case "$v" in 0 | 1 | 2 | 3 | 4) save VOICE_NS "$v"; log "assistant noise reduction $v" ;;
+		*) bad "VOICE_NS must be 0 to 4"; return 1 ;; esac ;;
 	FRIENDLY_NAME) # what Home Assistant shows; by default made from the
 		# host name ("burbumara-ventana" -> "BurbuMara ventana").
 		n=$(printf '%s' "$v" | tr -d '\000-\037"\\' | cut -c1-60)
@@ -379,6 +383,7 @@ state() {
 	[ "$(val IPV6 "$SAVED" 2>/dev/null)" = on ] && echo IPV6=on || echo IPV6=off
 	[ "$(val TEST_VERSIONS "$SAVED" 2>/dev/null)" = on ] && echo TEST_VERSIONS=on || echo TEST_VERSIONS=off
 	[ "$(val VOICE_WAKE "$SAVED" 2>/dev/null)" = on ] && echo VOICE_WAKE=on || echo VOICE_WAKE=off
+	v=$(val VOICE_NS "$SAVED" 2>/dev/null); echo "VOICE_NS=${v:-0}"
 }
 
 # 8 to 63 characters (what Home Assistant's box sends), and none of the ones

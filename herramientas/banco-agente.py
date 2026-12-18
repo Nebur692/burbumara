@@ -213,7 +213,7 @@ async def main():
         kinds[type(e).__name__] = kinds.get(type(e).__name__, 0) + 1
     # 14 settings less 2 this board lacks (IR level, status LED) and 2 the
     # media player stands for (speaker switch, speaker volume), and 16 more.
-    check(f"entities: 30 ({len(ha.ents)})", len(ha.ents) == 30)
+    check(f"entities: 31 ({len(ha.ents)})", len(ha.ents) == 31)
     check("entities: no IR level, no LED here", "ir_level" not in ha.ents and "status_led" not in ha.ents)
     check("entities: speaker is a media player", type(ha.ents["media_speaker"]).__name__ == "MediaPlayerInfo"
           and "speaker" not in ha.ents and "spk_vol" not in ha.ents and "play" not in ha.ents)
@@ -377,11 +377,12 @@ async def main():
     check("voice: satellite features", ha.info.voice_assistant_feature_flags == 61)
     cfg = await ha.c.get_voice_assistant_configuration(5)
     check("voice: no wake word on the camera itself", cfg.max_active_wake_words == 0 and not cfg.available_wake_words)
-    runs, audio, stops, run_times = [], [], [], []
+    runs, audio, stops, run_times, noise_levels = [], [], [], [], []
     end_on_stop = False
 
     async def on_start(conversation_id, flags, audio_settings, wake_word_phrase):
         runs.append((conversation_id, flags))
+        noise_levels.append(audio_settings.noise_suppression_level)
         run_times.append(time.monotonic())
         return 0                                  # 0: the audio comes over the API
 
@@ -515,6 +516,33 @@ async def main():
     new = runs[n0:]
     check(f"voice: Ask while listening for the wake word, one run that stays ({new})", len(new) == 1 and new[0][1] == 1)
     ha.c.send_voice_assistant_event(ev.VOICE_ASSISTANT_RUN_END, {})
+    # Home Assistant's noise suppression, as the user sets it: it goes with
+    # every request (speex, before the wake word and speech to text).
+    vn = ha.ents["voice_ns"]
+    check("voice: noise reduction select, off by default", list(vn.options) == ["Off", "Low", "Medium", "High", "Very high"]
+          and ha.st("voice_ns") == "Off" and noise_levels and noise_levels[-1] == 0)
+    ha.c.select_command(ha.key("voice_ns"), "High")
+    await until(lambda: ha.st("voice_ns") == "High")
+    await asyncio.sleep(5)
+    n0 = len(runs)
+    ha.c.button_command(ha.key("assist"))
+    check("voice: High asks Home Assistant for level 3", await until(lambda: len(runs) > n0, 10) and noise_levels[-1] == 3
+          and "VOICE_NS=3" in en.conf())
+    ha.c.send_voice_assistant_event(ev.VOICE_ASSISTANT_RUN_END, {})
+    # Right after boot prudynt's tap is not there yet: no run is asked for
+    # until it is (on the rack, 18-12-2026: two runs failed first).
+    os.unlink(en.path("audio_mic.pcm"))
+    await asyncio.sleep(6)
+    n0 = len(runs)
+    ha.c.button_command(ha.key("assist"))
+    await asyncio.sleep(3)
+    check("voice: no microphone tap, no run asked", len(runs) == n0)
+    os.mkfifo(en.path("audio_mic.pcm"))
+    ha.c.button_command(ha.key("assist"))
+    check("voice: the tap back, a run again", await until(lambda: len(runs) > n0, 10))
+    ha.c.send_voice_assistant_event(ev.VOICE_ASSISTANT_RUN_END, {})
+    ha.c.select_command(ha.key("voice_ns"), "Off")
+    await until(lambda: ha.st("voice_ns") == "Off")
     ha.c.switch_command(ha.key("wake_word"), False)
     await until(lambda: ha.st("wake_word") is False)
     unsub()
