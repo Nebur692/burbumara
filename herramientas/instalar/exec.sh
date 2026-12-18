@@ -1,13 +1,15 @@
 #!/bin/sh
-# BurbuMara - install on the Mi Camera 2K (MJSXJ03HL, T31N + JX-Q03P) from the microSD.
+# BurbuMara - install on the Mi Camera 2K (MJSXJ03HL: T31N or T31L, JX-Q03P or JX-Q03) from the microSD.
 #
 # The factory flasher (factory_t31_ZMC6tiIDQN) runs /sdcard/exec.sh first. This script never returns to
 # it: it does the whole job and reboots.
 #   1. disarm the flasher (it would run again on every boot) by deleting it; if that fails, stay still
 #      instead of rebooting into it again;
-#   2. check the camera is the right model;
-#   3. back up the whole flash, read the copy back from the card and compare with a second read;
-#   4. check the BurbuMara image (size and sha256);
+#   2. read the model (SoC and sensor);
+#   3. back up the whole flash, read the copy back from the card and compare with a second read: always,
+#      also when the image turns out to be for another variant (then the trip still leaves the backup);
+#   4. check the BurbuMara image: made for this camera's SoC and sensor (written in IMAGEN.SHA next to its
+#      sha256: "<sha256>  IMAGEN.BIN <soc> <sensor>"), size and sha256;
 #   5. write it straight from the card, read the whole flash back and compare;
 #   6. unmount the card and reboot.
 # Only applets present in the flasher's busybox are used (see ../solo-copia/applets-flasher.txt).
@@ -25,7 +27,8 @@
 #
 # BurbuMara - instalar en la Mi Camera 2K desde la microSD.
 # El flasheador de fábrica ejecuta /sdcard/exec.sh primero. Este guion no le devuelve el control: borra el
-# flasheador, comprueba el modelo, copia la flash y la relee desde la tarjeta, comprueba la imagen, la graba
+# flasheador, lee el modelo, copia la flash (siempre) y la relee desde la tarjeta, comprueba que la imagen es
+# de la variante de esta cámara (IMAGEN.SHA la lleva junto a su huella) y que está entera, la graba
 # desde la tarjeta, relee la flash entera, compara y reinicia. Nombres cortos y sin prefijos comunes, y la
 # caché vaciada tras cada lectura grande: así es el flasheador real (ver arriba).
 #
@@ -93,11 +96,6 @@ elif grep -q jxq03 /proc/jz/sinfo/info; then SENSOR=jxq03; fi
 log "soc=$SOC sensor=$SENSOR"
 cat /proc/mtd >"$R/MTD.TXT"
 cat /proc/jz/sinfo/info >"$R/SENSOR.TXT"
-if [ "$SOC" != "t31n" ] || [ "$SENSOR" != "jxq03p" ]; then
-	result "RESULT: FAIL (this image is for T31N + JX-Q03P, this camera is $SOC + $SENSOR; nothing written)"
-	finish
-fi
-
 # The whole flash must be ONE device of 16 MiB: the image is written from byte 0.
 if ! grep -q '^mtd1: 01000000 ' /proc/mtd; then
 	result "RESULT: FAIL (mtd1 is not the whole 16 MiB flash on this flasher; nothing written)"
@@ -125,7 +123,13 @@ if [ ! -f "$IMG" ] || [ ! -f "$IMG_SHA" ]; then
 	result "RESULT: FAIL (IMAGEN.BIN or IMAGEN.SHA missing; backup done, nothing written)"
 	finish
 fi
-WANT=$(cut -d' ' -f1 "$IMG_SHA")
+FOR=$(awk 'NR == 1 && NF == 4 { print $3, $4 }' "$IMG_SHA")
+log "image for: $FOR"
+if [ "$FOR" != "$SOC $SENSOR" ]; then
+	result "RESULT: FAIL (the image is for ${FOR:-an unknown variant}, this camera is $SOC $SENSOR; backup done, nothing written)"
+	finish
+fi
+WANT=$(awk 'NR == 1 { print $1 }' "$IMG_SHA")
 GOT=$(sha256sum "$IMG" | cut -d' ' -f1)
 drop image-read
 T=$(ls -l "$IMG" | awk '{print $5}')

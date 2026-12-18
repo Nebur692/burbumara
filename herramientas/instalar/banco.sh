@@ -15,10 +15,11 @@ IMAGE=busybox:1.36
 SIZE=16777216
 FAILS=0; CASES=0
 
-# case <name> <expected OK|FAIL> <flashcp mode ok|bad-once|bad> <sensor> <image: good|corrupt|missing> [mtd1 size, hex]
-#      [disarm: ok | stuck (rm does nothing either)]
+# case <name> <expected OK|FAIL> <flashcp mode ok|bad-once|bad> <camera: soc/sensor> <image: good|corrupt|missing|nofor>
+#      [mtd1 size, hex] [disarm: ok | stuck (rm does nothing either)] [the image is for: soc sensor]
 case_() {
-	local name=$1 want=$2 mode=$3 sensor=$4 img=$5 mtd=${6:-01000000} disarm=${7:-ok}
+	local name=$1 want=$2 mode=$3 soc=${4%/*} sensor=${4#*/} img=$5 mtd=${6:-01000000} disarm=${7:-ok}
+	local for=${8:-$soc $sensor}
 	local d="$BASE/$name" n="prueba-burbumara-$$-$name"
 	CASES=$((CASES + 1))
 	mkdir -p "$d/r/sdcard" "$d/r/sbin" "$d/r/proc/jz/sinfo" "$d/r/tmp"
@@ -26,7 +27,7 @@ case_() {
 	cp "$d/r/mtd1" "$d/original.bin"
 	echo "sensor :$sensor" >"$d/r/proc/jz/sinfo/info"
 	echo "mtd1: $mtd 00008000 \"all\"" >"$d/r/proc/mtd"
-	printf '#!/bin/sh\necho t31n\n' >"$d/r/sbin/soc"; chmod +x "$d/r/sbin/soc"
+	printf '#!/bin/sh\necho %s\n' "$soc" >"$d/r/sbin/soc"; chmod +x "$d/r/sbin/soc"
 	echo "flasher start" >"$d/r/tmp/flasher.log"
 	: >"$d/r/sdcard/factory_t31_ZMC6tiIDQN"
 	# What else the real card holds (read later by BurbuMara, never by this script).
@@ -34,11 +35,16 @@ case_() {
 	head -c $SIZE /dev/urandom >"$d/image.bin"
 	case $img in
 		good) cp "$d/image.bin" "$d/r/sdcard/IMAGEN.BIN"
-			echo "$(sha256sum "$d/image.bin" | cut -d" " -f1)  IMAGEN.BIN" >"$d/r/sdcard/IMAGEN.SHA" ;;
+			echo "$(sha256sum "$d/image.bin" | cut -d" " -f1)  IMAGEN.BIN $for" >"$d/r/sdcard/IMAGEN.SHA" ;;
 		corrupt) cp "$d/image.bin" "$d/r/sdcard/IMAGEN.BIN"
-			echo "$(sha256sum "$d/image.bin" | cut -d" " -f1)  IMAGEN.BIN" >"$d/r/sdcard/IMAGEN.SHA"
-			printf 'X' | dd of="$d/r/sdcard/IMAGEN.BIN" bs=1 seek=1000 conv=notrunc 2>/dev/null ;;
+			echo "$(sha256sum "$d/image.bin" | cut -d" " -f1)  IMAGEN.BIN $for" >"$d/r/sdcard/IMAGEN.SHA"
+			# Flip one byte (a fixed one could already hold that value: then nothing would be damaged).
+			local byte; byte=$(od -An -tu1 -j1000 -N1 "$d/image.bin" | tr -d ' ')
+			printf "\\$(printf %03o $(((byte + 1) % 256)))" | dd of="$d/r/sdcard/IMAGEN.BIN" bs=1 seek=1000 conv=notrunc 2>/dev/null
+			cmp -s "$d/image.bin" "$d/r/sdcard/IMAGEN.BIN" && echo "  ! $name: the image was not damaged" ;;
 		missing) ;;
+		nofor) cp "$d/image.bin" "$d/r/sdcard/IMAGEN.BIN"
+			echo "$(sha256sum "$d/image.bin" | cut -d" " -f1)  IMAGEN.BIN" >"$d/r/sdcard/IMAGEN.SHA" ;;
 	esac
 	echo "$mode" >"$d/flashcp-mode"
 	sed -e "s#/sdcard#/b/r/sdcard#g" -e "s#/dev/mtd1#/b/r/mtd1#g" -e "s#/sbin/soc#/b/r/sbin/soc#g" \
@@ -89,7 +95,8 @@ case_() {
 	grep -q '^card: ' "$d/r/sdcard/BMARA/LOG.TXT" || { ok=0; why="$why card mount not logged;"; }
 	if grep -q "not found" "$d/r/tmp/flasher.log"; then ok=0; why="$why missing applet;"; fi
 	local backup="$d/r/sdcard/BMARA/COPIA.BIN"
-	if [ "$sensor" = jxq03p ] && [ "$mtd" = 01000000 ] && [ "$disarm" != stuck ]; then
+	# The backup is made before the image is looked at: every case that gets that far leaves it.
+	if [ "$mtd" = 01000000 ] && [ "$disarm" != stuck ]; then
 		cmp -s "$d/original.bin" "$backup" || { ok=0; why="$why backup differs from the original flash;"; }
 	fi
 	if [ "$want" = OK ]; then
@@ -112,14 +119,18 @@ case_() {
 }
 
 echo "Bench: $(basename "$(dirname "$SCRIPT")")/$(basename "$SCRIPT")"
-case_ ok              OK   ok       jxq03p good
-case_ second-attempt  OK   bad-once jxq03p good
-case_ write-fails     FAIL bad      jxq03p good
-case_ wrong-sensor    FAIL ok       jxq03  good
-case_ corrupt-image   FAIL ok       jxq03p corrupt
-case_ no-image        FAIL ok       jxq03p missing
-case_ small-flash     FAIL ok       jxq03p good    00800000
-case_ cannot-disarm   FAIL ok       jxq03p good    01000000 stuck
+case_ ok              OK   ok       t31n/jxq03p good
+case_ ok-t31l         OK   ok       t31l/jxq03p good
+case_ ok-jxq03        OK   ok       t31n/jxq03  good
+case_ second-attempt  OK   bad-once t31n/jxq03p good
+case_ write-fails     FAIL bad      t31n/jxq03p good
+case_ wrong-sensor    FAIL ok       t31n/jxq03  good    01000000 ok "t31n jxq03p"
+case_ wrong-soc       FAIL ok       t31l/jxq03p good    01000000 ok "t31n jxq03p"
+case_ image-says-not  FAIL ok       t31n/jxq03p nofor
+case_ corrupt-image   FAIL ok       t31n/jxq03p corrupt
+case_ no-image        FAIL ok       t31n/jxq03p missing
+case_ small-flash     FAIL ok       t31n/jxq03p good    00800000
+case_ cannot-disarm   FAIL ok       t31n/jxq03p good    01000000 stuck
 echo "$FAILS failure(s) in $CASES cases"
 rm -r -- "${BASE:?}"
 [ "$(docker ps -aq --filter label=prueba=burbumara-banco | wc -l)" = 0 ] || echo "  ! test containers left"

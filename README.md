@@ -14,6 +14,9 @@ Built on top of [Thingino](https://github.com/themactep/thingino-firmware). Not 
 
 - `herramientas/solo-copia/`: full flash backup from the microSD card, writing nothing to the camera. Keep that backup: it is the
   only way back to the stock firmware.
+- `herramientas/instalar/`: install from the microSD card. `prepara-sd.sh` fills the card from a built image and writes the
+  image's variant (SoC and sensor) next to its sha256; the installer backs up the whole flash first and writes only if the
+  camera is that variant (T31N or T31L, JX-Q03P or JX-Q03).
 - `docs/`: hardware notes and how-tos.
 
 **Home Assistant.** The camera speaks the ESPHome native API (encrypted) and announces itself by mDNS: Home Assistant
@@ -50,6 +53,9 @@ Sin relación con Xiaomi.
 
 - `herramientas/solo-copia/`: copia completa de la flash desde la microSD, sin escribir nada en la cámara. Guarda esa copia: es
   la única forma de volver al firmware original.
+- `herramientas/instalar/`: instalación desde la microSD. `prepara-sd.sh` rellena la tarjeta a partir de una imagen compilada y
+  escribe su variante (SoC y sensor) junto a su sha256; el instalador copia antes la flash entera y solo escribe si la cámara es
+  de esa variante (T31N o T31L, JX-Q03P o JX-Q03).
 - `docs/`: notas de hardware y guías.
 
 **Home Assistant.** La cámara habla el API nativo de ESPHome (cifrado) y se anuncia por mDNS: Home Assistant la descubre y
