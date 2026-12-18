@@ -10,7 +10,7 @@
     "mic_agc_target_level_dbfs": 10,
     "mic_agc_compression_gain_db": 30,
     "spk_enabled": true,
-    "tap_enabled": false
+    "tap_enabled": true
   },
   "http": {
     "enabled": false,

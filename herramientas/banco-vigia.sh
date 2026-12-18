@@ -110,8 +110,9 @@ camera standby; : >"$R/pid"; echo night >"$R/run/thingino/daynight_mode"; : >"$R
 check "standby: nothing done"            '[ ! -s "$R/calls" ]'
 stop
 
-# 8. The Home Assistant link died: started again once, in standby too; not
-# during a firmware update, nor when there is no MQTT_HOST.
+# 8. The Home Assistant link died: started again once, in standby too, with
+# no setting needed (the ESPHome API waits for Home Assistant); not during a
+# firmware update.
 agent_root() { # agent_root <name> <conf line>: the link's PID file holds a dead PID
 	camera "$1"; metrics 1 100 1 100; : >"$R/run/burbumara/standby"
 	printf '%s\n' "$2" >"$R/etc/burbumara.conf"
@@ -121,17 +122,14 @@ agent_root() { # agent_root <name> <conf line>: the link's PID file holds a dead
 		>"$R/etc/init.d/S92burbumara-agente"
 	chmod +x "$R/etc/init.d/S92burbumara-agente"
 }
-agent_root agent "MQTT_HOST=10.0.0.2"; start
+agent_root agent ""; start
 check "link dead: started again"         'until_ 5 "[ \"\$(calls \"S92burbumara-agente restart\")\" = 1 ]"'
 sleep 1.5
 check "link alive: left alone"           '[ "$(calls "S92burbumara-agente restart")" = 1 ]'
-check "link: logged with E-mqtt"         'grep -q "E-mqtt: the Home Assistant link" "$R/log" "$R/out" 2>/dev/null'
+check "link: logged with E-agente"       'grep -q "E-agente: the Home Assistant link" "$R/log" "$R/out" 2>/dev/null'
 stop
-agent_root agentota "MQTT_HOST=10.0.0.2"; mkdir -p "$R/run/burbumara/ota.lock"; start; sleep 1.5
+agent_root agentota ""; mkdir -p "$R/run/burbumara/ota.lock"; start; sleep 1.5
 check "link dead during update: no"      '[ "$(calls "S92burbumara-agente restart")" = 0 ]'
-stop
-agent_root agentoff "MQTT_PORT=1883"; start; sleep 1.5
-check "no MQTT_HOST: link left off"      '[ "$(calls "S92burbumara-agente restart")" = 0 ]'
 stop
 
 # 9. On OpenIPC: the video is S95prudynt, and a new prudynt at night is

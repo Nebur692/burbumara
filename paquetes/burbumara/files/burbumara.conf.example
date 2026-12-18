@@ -78,12 +78,15 @@ WIFI_PASS=
 #SPEAKER=on
 #SPK_VOL=60
 
-# --- Home Assistant (MQTT) ---
-# Every setting above also appears in Home Assistant, plus a "Camera" switch
-# (standby: no video, no infrared, no microphone) and firmware updates.
-#MQTT_HOST=
-#MQTT_PORT=1883
-#MQTT_USER=
-#MQTT_PASS=
+# --- Home Assistant (ESPHome native API) ---
+# Nothing to set: Home Assistant discovers the camera by mDNS and adds it with
+# its ESPHome integration, handing it its encryption key. Every setting above
+# also appears there, plus a "Camera" switch (standby: no video, no infrared,
+# no microphone), the speaker as a media player, an Assist satellite and
+# firmware updates.
+# The name Home Assistant shows (default: from HOSTNAME, "BurbuMara <name>").
+#FRIENDLY_NAME=
+# Only to give a camera back the key Home Assistant already has for it.
+#API_KEY=
 # Entity names: en (default) or es.
 #LANGUAGE=en

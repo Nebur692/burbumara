@@ -4,7 +4,7 @@
 #
 ################################################################################
 
-BURBUMARA_VERSION = 0.1.18
+BURBUMARA_VERSION = 0.2.0
 BURBUMARA_SITE_METHOD = local
 BURBUMARA_LICENSE = GPL-2.0
 # Where the firmware looks for its updates.
@@ -22,12 +22,15 @@ BURBUMARA_SITE = $(BR2_EXTERNAL_GENERAL_PATH)/package/burbumara
 BURBUMARA_DEPENDENCIES = mbedtls-openipc
 endif
 
-# The Home Assistant agent: one C file, no library beyond the C library.
+# The Home Assistant agent: the ESPHome native API (src/esphome/: protobuf,
+# Noise encryption on mbedtls, the API server, mDNS), no other library.
 # The update signature checker: the release public key built in, mbedtls.
+BURBUMARA_AGENT_SRC = burbumara-agente.c esphome/api.c esphome/pb.c esphome/noise.c esphome/mdns.c esphome/voz.c
 define BURBUMARA_BUILD_CMDS
-	$(TARGET_CC) $(TARGET_CFLAGS) -Os -Wall -Wextra -Werror \
+	$(TARGET_CC) $(TARGET_CFLAGS) -Os -Wall -Wextra -Werror -I$(@D)/src \
 		-DBURBUMARA_REPO='"$(BURBUMARA_REPO)"' \
-		-o $(@D)/burbumara-agente $(@D)/src/burbumara-agente.c $(TARGET_LDFLAGS)
+		-o $(@D)/burbumara-agente $(addprefix $(@D)/src/,$(BURBUMARA_AGENT_SRC)) \
+		$(TARGET_LDFLAGS) -lmbedcrypto -lm
 	sed 's/.*/"&\\n"/' $(@D)/files/burbumara-firma.pub >$(@D)/src/burbumara-firma.pub.h
 	$(TARGET_CC) $(TARGET_CFLAGS) -Os -Wall -Wextra -Werror -I$(@D)/src \
 		-o $(@D)/burbumara-firma $(@D)/src/burbumara-firma.c $(TARGET_LDFLAGS) -lmbedcrypto

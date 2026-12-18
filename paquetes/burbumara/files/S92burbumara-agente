@@ -1,6 +1,6 @@
 #!/bin/sh
 # BurbuMara: the camera in Home Assistant (see /usr/sbin/burbumara-agente).
-# Starts after the network; without MQTT_HOST it exits on its own.
+# Starts after the network and waits for Home Assistant (ESPHome native API).
 # BurbuMara (c) Nebur692 - GPL-2.0
 
 PIDFILE=/run/burbumara-agente.pid

@@ -15,8 +15,8 @@
 #   - the status LED, on a board that has one (burbumara-led): ok, fallo
 #     (no video, frames missing or no WiFi) or apagado (standby), told
 #     only when it changes.
-#   - every minute: the Home Assistant link is running (when MQTT_HOST is
-#     set), standby or not; never while a firmware update runs.
+#   - every minute: the Home Assistant link (burbumara-agente) is running,
+#     standby or not; never while a firmware update runs.
 #
 # BurbuMara (c) Nebur692 - GPL-2.0
 
@@ -77,11 +77,10 @@ s0=0; s1=0; dead=0; last_braked=0; synced_pid=""; tick=0; led_last=""
 # The Home Assistant link: back up if it died (a crash must not leave the
 # camera "unavailable" in HA until the next reboot).
 check_agent() {
-	grep -q '^MQTT_HOST=.' "$CONF" 2>/dev/null || return 0
 	[ -e "$OTA_LOCK" ] && return 0
 	p=$(cat "$AGENT_PID" 2>/dev/null)
 	[ -n "$p" ] && kill -0 "$p" 2>/dev/null && return 0
-	log "E-mqtt: the Home Assistant link is not running: starting it again"
+	log "E-agente: the Home Assistant link is not running: starting it again"
 	"$AGENT_INIT" restart >/dev/null 2>&1
 }
 

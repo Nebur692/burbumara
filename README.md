@@ -16,12 +16,15 @@ Built on top of [Thingino](https://github.com/themactep/thingino-firmware). Not 
   only way back to the stock firmware.
 - `docs/`: hardware notes and how-tos.
 
-**Home Assistant.** Set `MQTT_HOST` (and its user and password) in `burbumara.conf` and the camera appears on its own through
-MQTT discovery: a *Camera* switch (standby: no video, no infrared, no microphone; it holds after a power cut), day/night,
-infrared LEDs, 180° rotation, mains frequency, main codec, detection stream size, microphone and speaker, a sound level
-sensor, the speaker (play a URL such as a TTS message, a chime, stop) with a *Speaking* sensor while it plays, restart,
-diagnostics (with a *microSD card* sensor), and a *Firmware* update entity, with a *Test versions* switch to also be offered
-the releases marked as a test. A camera that has them also gets the *Infrared brightness* (1-100 %) and the *Status LED*.
+**Home Assistant.** The camera speaks the ESPHome native API (encrypted) and announces itself by mDNS: Home Assistant
+discovers it and adds it with its ESPHome integration, handing it its encryption key on the way ([how](docs/esphome.md)).
+It brings a *Camera* switch (standby: no video, no infrared, no microphone; it holds after a power cut), day/night,
+infrared LEDs, 180° rotation, mains frequency, main codec, detection stream size, microphone, a sound level sensor, the
+speaker as a media player (text-to-speech, announcements, volume, mute) plus a chime, a *Speaking* sensor while it plays,
+an Assist satellite (talk to Home Assistant's voice assistant through the camera; its wake word behind a *Listen for the
+wake word* switch, or an *Ask the assistant* button), restart, diagnostics (with a *microSD card* sensor), and a *Firmware*
+update entity, with a *Test versions* switch to also be offered the releases marked as a test. A camera that has them also
+gets the *Infrared brightness* (1-100 %) and the *Status LED*. Frigate keeps its RTSP streams, untouched.
 
 **Updates.** The *Firmware* entity offers each new GitHub release. An update only rewrites the kernel and the system: the
 bootloader and the settings are never touched. Nothing is written until the release's signature, the camera model, the
@@ -49,13 +52,16 @@ Sin relación con Xiaomi.
   la única forma de volver al firmware original.
 - `docs/`: notas de hardware y guías.
 
-**Home Assistant.** Pon `MQTT_HOST` (y su usuario y contraseña) en `burbumara.conf` y la cámara aparece sola por el
-descubrimiento MQTT: interruptor *Cámara* (reposo: sin vídeo, sin infrarrojos y sin micrófono; aguanta un corte de luz),
-día/noche, LED infrarrojos, giro de 180°, frecuencia de la red, códec principal, tamaño de la emisión de detección, micrófono y
-altavoz, un sensor de nivel de sonido, el altavoz (reproducir una URL, como un mensaje de voz, un timbre, parar) con un sensor
-*Hablando* mientras suena, reinicio, diagnóstico (con un sensor *Tarjeta microSD*) y una entidad de actualización *Firmware*, con
-un interruptor *Versiones de prueba* para que también ofrezca las publicaciones marcadas como de prueba. Si la cámara las tiene, también aparecen la
-*Intensidad del infrarrojo* (1-100 %) y el *LED de estado*.
+**Home Assistant.** La cámara habla el API nativo de ESPHome (cifrado) y se anuncia por mDNS: Home Assistant la descubre y
+la añade con su integración de ESPHome, y de paso le entrega su clave de cifrado ([cómo](docs/esphome.md)). Trae un
+interruptor *Cámara* (reposo: sin vídeo, sin infrarrojos y sin micrófono; aguanta un corte de luz), día/noche, LED
+infrarrojos, giro de 180°, frecuencia de la red, códec principal, tamaño de la emisión de detección, micrófono, un sensor de
+nivel de sonido, el altavoz como reproductor multimedia (texto a voz, avisos, volumen, silencio) y un timbre, un sensor
+*Hablando* mientras suena, un satélite de Assist (hablar con el asistente de voz de Home Assistant a través de la cámara; su
+palabra de activación tras un interruptor *Escuchar la palabra de activación*, o un botón *Preguntar al asistente*),
+reinicio, diagnóstico (con un sensor *Tarjeta microSD*) y una entidad de actualización *Firmware*, con un interruptor
+*Versiones de prueba* para que también ofrezca las publicaciones marcadas como de prueba. Si la cámara las tiene, también
+aparecen la *Intensidad del infrarrojo* (1-100 %) y el *LED de estado*. Frigate conserva sus emisiones RTSP, sin cambios.
 
 **Actualizaciones.** La entidad *Firmware* ofrece cada publicación nueva de GitHub. Una actualización solo regraba el núcleo y
 el sistema: el cargador de arranque y los ajustes no se tocan nunca. No se escribe nada hasta comprobar la firma de la
