@@ -19,7 +19,7 @@ trap 'rm -r -- "${BASE:?}"' EXIT
 
 # 1. Full file, Windows line endings and quotes; then the card is redacted.
 mkroot full; R=$BASE/full
-printf 'WIFI_SSID="Mi red con espacios"\r\nWIFI_PASS=una clave=con #igual\r\nCOUNTRY=es\r\nHOSTNAME=cam-door\r\nTZ=Europe/Madrid\r\nNTP=a.example,b.example\r\nRTSP_USER=frigate\r\nRTSP_PASS=secreto123\r\nMAINS_HZ=50\r\nCODEC_CH0=H264\r\nDETECT_RES=1280x720\r\nIR_LEDS=off\r\nMQTT_HOST=10.0.0.2\r\nMQTT_PASS=mqttpass\r\n' >"$R/sd/burbumara.conf"
+printf 'WIFI_SSID="Mi red con espacios"\r\nWIFI_PASS=una clave=con #igual\r\nCOUNTRY=es\r\nHOSTNAME=cam-door\r\nTZ=Europe/Madrid\r\nNTP=a.example,b.example\r\nRTSP_USER=frigate\r\nRTSP_PASS=secreto123\r\nMAINS_HZ=50\r\nCODEC_CH0=H264\r\nDETECT_RES=1280x720\r\nIR_LEDS=off\r\nAPI_KEY=q5AxRZ7hb3uS8gqOxBrd0ZWGJr3HrD6TB0cOFnB5xWc=\r\nFRIENDLY_NAME=Cámara puerta\r\n' >"$R/sd/burbumara.conf"
 run "$R" S10burbumara start
 check "full: wifi ssid with spaces"      '[ "$(sed -n 1p "$R/etc/wlan.called")" = "Mi red con espacios" ]'
 check "full: wifi pass with = and #"     '[ "$(sed -n 2p "$R/etc/wlan.called")" = "una clave=con #igual" ]'
@@ -34,10 +34,11 @@ check "full: anti-flicker 50 Hz = 1"     '[ "$(j "$R/etc/prudynt.user.json" imag
 check "full: codec h264"                 '[ "$(j "$R/etc/prudynt.user.json" stream0.format)" = H264 ]'
 check "full: detect 1280x720"            '[ "$(j "$R/etc/prudynt.user.json" stream1.height)" = 720 ]'
 check "full: IR off"                     '[ "$(j "$R/etc/thingino.json" daynight.controls.ir850)" = false ]'
-check "full: mqtt pass saved, mode 600"  'grep -q "^MQTT_PASS=mqttpass$" "$R/etc/burbumara.conf" && [ "$(stat -c %a "$R/etc/burbumara.conf")" = 600 ]'
+check "full: api key saved, mode 600"    'grep -q "^API_KEY=q5AxRZ7hb3uS8gqOxBrd0ZWGJr3HrD6TB0cOFnB5xWc=$" "$R/etc/burbumara.conf" && [ "$(stat -c %a "$R/etc/burbumara.conf")" = 600 ]'
+check "full: friendly name saved"        'grep -q "^FRIENDLY_NAME=Cámara puerta$" "$R/etc/burbumara.conf"'
 check "full: no wifi/rtsp pass saved"    '! grep -q "WIFI_PASS\|RTSP_PASS=" "$R/etc/burbumara.conf"'
 check "full: card file removed"          '[ ! -e "$R/sd/burbumara.conf" ]'
-check "full: card copy has no password"  '! grep -q "secreto123\|una clave\|mqttpass" "$R/sd/burbumara.conf.applied"'
+check "full: card copy has no secret"    '! grep -q "secreto123\|una clave\|q5AxRZ7hb3" "$R/sd/burbumara.conf.applied"'
 check "full: no random rtsp file"        '[ ! -e "$R/sd/burbumara-rtsp.txt" ]'
 
 # 2. Second boot without the card file: nothing changes, country stays once.
@@ -130,7 +131,7 @@ check "set: mic volume kept and shown"   '[ "$(j "$R/etc/prudynt.user.json" audi
 check "set: mic volume sent live"        'grep -q "^prudyntctl json {\"audio\":{\"mic_vol\":50}}$" "$R/calls"'
 check "set: volume 500 refused (1)"      '[ "$(rc MIC_VOL 500)" = 1 ] && [ "$(st MIC_VOL)" = 50 ]'
 check "set: command in value refused"    '[ "$(rc MIC_VOL "\$(touch $R/pwned3)")" = 1 ] && [ ! -e "$R/pwned3" ]'
-check "set: WiFi not settable (2)"       '[ "$(rc WIFI_PASS x)" = 2 ] && [ "$(rc MQTT_HOST x)" = 2 ]'
+check "set: WiFi not settable (2)"       '[ "$(rc WIFI_PASS x)" = 2 ] && [ "$(rc HOSTNAME x)" = 2 ]'
 check "set: speaker off, live"           '[ "$(rc SPEAKER OFF)" = 0 ] && [ "$(st SPEAKER)" = off ] && grep -q "spk_enabled\":false" "$R/calls"'
 check "set: flip on"                     '[ "$(rc FLIP ON)" = 0 ] && [ "$(st FLIP)" = on ] && [ "$(j "$R/etc/prudynt.user.json" image.hflip)" = true ]'
 check "set: mains 60 Hz"                 '[ "$(rc MAINS_HZ 60)" = 0 ] && [ "$(st MAINS_HZ)" = 60 ]'
@@ -155,6 +156,11 @@ check "standby: survives a power cut"    '[ -e "$R/run/burbumara/standby" ]'
 check "standby off: starts both"         '[ "$(rc STANDBY OFF)" = 0 ] && [ ! -e "$R/run/burbumara/standby" ] && grep -q "^S31prudynt start$" "$R/calls" && grep -q "^S10daynightd start$" "$R/calls"'
 run "$R" burbumara-conf early
 check "standby off: stays off at boot"   '[ ! -e "$R/run/burbumara/standby" ]'
+# 0.2.0: Home Assistant over the ESPHome API; the MQTT broker's address and
+# password an older camera kept go at the first boot, the rest stays.
+printf 'MQTT_HOST=10.0.0.2\nMQTT_PORT=1883\nMQTT_USER=camara\nMQTT_PASS=viejaclave\nLANGUAGE=es\n' >>"$R/etc/burbumara.conf"
+run "$R" burbumara-conf early
+check "0.2.0: MQTT settings gone, rest kept" '! grep -q "^MQTT_\|viejaclave" "$R/etc/burbumara.conf" && grep -q "^LANGUAGE=es$" "$R/etc/burbumara.conf" && [ "$(stat -c %a "$R/etc/burbumara.conf")" = 600 ]'
 
 
 # 9. WIFI_MAC: the factory address is kept; bad ones are refused.

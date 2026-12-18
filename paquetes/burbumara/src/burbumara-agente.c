@@ -222,7 +222,7 @@ static int kv_get(const char *text, const char *key, char *out, size_t size)
 	return found;
 }
 
-/* Only characters that are safe inside a JSON string and a topic. */
+/* Only characters that are safe in a name Home Assistant shows and in a log line. */
 static void clean(char *s)
 {
 	for (; *s; s++)

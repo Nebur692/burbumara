@@ -15,7 +15,7 @@
 # Where each setting lives (so there is a single truth for each one):
 #   video and audio  -> /etc/prudynt.user.json (prudynt's user layer)
 #   day/night and IR -> daynightd's settings (DAYNIGHT_JSON below)
-#   the rest         -> /etc/burbumara.conf (mode 600: holds MQTT_PASS)
+#   the rest         -> /etc/burbumara.conf (mode 600: holds API_KEY)
 # All of them are in the data partition and are kept by updates.
 #
 # The same script on Thingino (Ingenic) and OpenIPC (HiSilicon); what differs
@@ -252,10 +252,11 @@ apply_key() {
 		o=$(onoff "$v"); [ -n "$o" ] || { bad "VOICE_WAKE must be on or off"; return 1; }
 		save VOICE_WAKE "$o"
 		log "wake word listening $o" ;;
-	MQTT_HOST | MQTT_USER | MQTT_PASS) save "$k" "$v" ;;
-	MQTT_PORT)
-		echo "$v" | grep -qE '^[0-9]{1,5}$' || { bad "MQTT_PORT must be a number"; return 1; }
-		save MQTT_PORT "$v" ;;
+	FRIENDLY_NAME) # what Home Assistant shows; by default made from the
+		# host name ("burbumara-ventana" -> "BurbuMara ventana").
+		n=$(printf '%s' "$v" | tr -d '\000-\037"\\' | cut -c1-60)
+		[ -n "$n" ] || { bad "FRIENDLY_NAME is empty"; return 1; }
+		save FRIENDLY_NAME "$n" ;;
 	LANGUAGE)
 		case "$v" in en | es) save LANGUAGE "$v" ;; *) bad "LANGUAGE must be en or es"; return 1 ;; esac ;;
 	STANDBY) # the camera switch: 1 = no video, no IR, no microphone
@@ -347,8 +348,7 @@ apply_file() {
 		if wifi_set "$ssid" "$pass"; then log "WiFi network set"
 		else log "E-wifi: the WiFi name or password was rejected (WPA2 needs 8-63 characters)"; fi
 	fi
-	for k in COUNTRY WIFI_MAC HOSTNAME TZ NTP RTSP_USER RTSP_PASS LANGUAGE $SETTABLE \
-		MQTT_HOST MQTT_PORT MQTT_USER MQTT_PASS; do
+	for k in COUNTRY WIFI_MAC HOSTNAME TZ NTP RTSP_USER RTSP_PASS LANGUAGE FRIENDLY_NAME $SETTABLE; do
 		v=$(val "$k" "$f"); [ -n "$v" ] && apply_key "$k" "$v" 0
 	done
 	return 0
@@ -404,6 +404,11 @@ redacted() {
 }
 
 early() {
+	# Home Assistant moved from MQTT to the ESPHome API (0.2.0): the broker's
+	# address and password a camera kept are of no use and do not stay.
+	for k in MQTT_HOST MQTT_PORT MQTT_USER MQTT_PASS; do
+		grep -q "^$k=" "$SAVED" 2>/dev/null && unsave "$k"
+	done
 	# The WiFi driver is loaded by S36wireless with options fixed at build
 	# time; busybox modprobe adds the options of /etc/modprobe.d, which lives
 	# in the data partition and survives updates.
