@@ -117,6 +117,28 @@ done
 VERSION=$(git -C "$REPO" describe --tags --always --dirty 2>/dev/null || echo dev)
 echo "BurbuMara $VERSION on OpenIPC $OPENIPC_REF for $CAMERA"
 
+# The kernel at a fixed commit (capa/<camera>/kernel.ref). OpenIPC takes it
+# from a GitHub archive of a branch of openipc/linux (<vendor>-<family>), and a
+# branch moves: on 18-12-2026 the archive in the cache was 081d511 and the
+# branch a2327cf, so a build from a clean cache would have taken another
+# kernel. A GitHub archive carries its commit (git get-tar-commit-id): the
+# cached one is used only when it is that commit; else that commit is fetched,
+# checked, and kept under the name OpenIPC looks for.
+KERNEL_REF=$(tr -d " \n" <"$CAPA/kernel.ref" 2>/dev/null)
+[[ $KERNEL_REF =~ ^[0-9a-f]{40}$ ]] || { echo "capa/$CAMERA/kernel.ref: no kernel commit (40 hex digits)" >&2; exit 1; }
+kv=$(sed -n 's/^BR2_OPENIPC_SOC_VENDOR="\(.*\)"$/\1/p' "$DEFCONFIG")
+kf=$(sed -n 's/^BR2_OPENIPC_SOC_FAMILY="\(.*\)"$/\1/p' "$DEFCONFIG")
+[ -n "$kv" ] && [ -n "$kf" ] || { echo "$DEFCONFIG: no SoC vendor or family" >&2; exit 1; }
+KTAR="$WORK/dl/linux/$kv-$kf.tar.gz"
+if [ "$(gzip -dc "$KTAR" 2>/dev/null | git get-tar-commit-id 2>/dev/null)" != "$KERNEL_REF" ]; then
+	mkdir -p "$WORK/dl/linux"
+	curl -sSfL --retry 3 -o "$KTAR.part" "https://github.com/openipc/linux/archive/$KERNEL_REF.tar.gz"
+	[ "$(gzip -dc "$KTAR.part" | git get-tar-commit-id)" = "$KERNEL_REF" ] ||
+		{ echo "the kernel archive is not commit $KERNEL_REF" >&2; rm -f "$KTAR.part"; exit 1; }
+	mv "$KTAR.part" "$KTAR"
+fi
+echo "kernel: openipc/linux $KERNEL_REF"
+
 # Always from a clean output, like the Thingino build; the download cache
 # keeps a clean build to a few minutes. Buildroot's configure scripts refuse
 # root unless told (the build container runs as root).
