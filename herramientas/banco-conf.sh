@@ -99,6 +99,20 @@ done
 check "access: 5 bad passwords refused"  '[ "$(grep -c "E-ajuste" "$R/out")" = 5 ] && [ "$(cat "$R/etc/shadow")" = "root:Otra.Clave-22" ] && [ ! -e "$R/x" ]'
 run "$R" burbumara-conf set IPV6 off
 check "access: IPv6 off now"             '[ "$(cat "$R"/proc/ipv6/*/disable_ipv6 | tr -d "\n")" = 111 ] && grep -q "^killall odhcp6c$" "$R/calls"'
+# The ESPHome API key: Home Assistant hands it over (by stdin); only the
+# base64 of 32 bytes is taken; it is never logged; empty clears it.
+K=$(head -c 32 /dev/urandom | base64)
+run "$R" "printf '%s\n' '$K' | burbumara-conf set API_KEY -"
+check "api key: kept"                    'grep -qx "API_KEY=$K" "$R/etc/burbumara.conf"'
+check "api key: never logged"            '! grep -rqF "$K" "$R/log" "$R/out"'
+: >"$R/out"
+for bad in corta "$(head -c 31 /dev/urandom | base64)" "$(head -c 33 /dev/urandom | base64)" 'AAAA AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=' '$(touch x)AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='; do
+	run "$R" "printf '%s\n' '$bad' | burbumara-conf set API_KEY -"
+done
+check "api key: 5 bad keys refused"      '[ "$(grep -c "E-ajuste" "$R/out")" = 5 ] && grep -qx "API_KEY=$K" "$R/etc/burbumara.conf" && [ ! -e "$R/x" ]'
+check "api key: hidden when redacted"    'run "$R" burbumara-conf redacted "$R/etc/burbumara.conf"; grep -q "^API_KEY=(saved in the camera)" "$R/out" && ! grep -qF "$K" "$R/out"'
+run "$R" "printf '\n' | burbumara-conf set API_KEY -"
+check "api key: cleared"                 '! grep -q "^API_KEY=" "$R/etc/burbumara.conf"'
 
 # 7. The file is data, not code: a command in a value is never run.
 mkroot inject; R=$BASE/inject

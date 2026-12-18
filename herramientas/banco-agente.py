@@ -1,0 +1,455 @@
+#!/usr/bin/env python3
+"""Drives burbumara-agente the way Home Assistant does (see banco-agente.sh).
+
+    banco-agente.py <base>     (the roots banco-agente.sh built: en, es, placa)
+
+Every check talks to the agent through aioesphomeapi, Home Assistant's own
+library for the ESPHome native API, and looks at what the agent did in its
+camera root (the settings file, the stand-ins' calls, the speaker's pipes).
+
+BurbuMara (c) Nebur692 - GPL-2.0
+"""
+import asyncio
+import base64
+import logging
+import os
+import re
+import socket
+import subprocess
+import sys
+import threading
+import time
+
+from aioesphomeapi import APIClient, LogLevel, MediaPlayerCommand, MediaPlayerState, UpdateCommand
+from aioesphomeapi.core import InvalidEncryptionKeyAPIError, RequiresEncryptionAPIError
+from zeroconf import ServiceStateChange
+from zeroconf.asyncio import AsyncServiceBrowser, AsyncServiceInfo, AsyncZeroconf
+
+BASE = sys.argv[1]
+logging.disable(logging.CRITICAL)        # aioesphomeapi tells of every retry
+ZERO = base64.b64encode(bytes(32)).decode()
+fails = 0
+
+
+def check(name, ok):
+    global fails
+    print(f"{'OK  ' if ok else 'FAIL'}  {name}", flush=True)
+    if not ok:
+        fails += 1
+
+
+def read(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+async def until(cond, seconds=10):
+    """A condition, never a fixed wait."""
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if cond():
+            return True
+        await asyncio.sleep(0.1)
+    return cond()
+
+
+class Camera:
+    """A camera root: the agent, and prudynt's side of the speaker and the meter."""
+
+    def __init__(self, name):
+        self.name = name
+        self.root = os.path.join(BASE, name)
+        self.proc = None
+        self.metrics = "prudynt_stream_fps{stream=\"0\"} 20\nburbumara_mic_level_dbfs -42.4\nburbumara_speaker_active 0\n"
+        for fifo in ("play", "playctl"):
+            p = self.path(fifo)
+            if not os.path.exists(p):
+                os.mkfifo(p)
+            threading.Thread(target=self._pipe, args=(p,), daemon=True).start()
+        threading.Thread(target=self._meter, daemon=True).start()
+
+    def path(self, *p):
+        return os.path.join(self.root, *p)
+
+    def _pipe(self, path):
+        # Held open read-write, so a reader is always there, like prudynt's.
+        fd = os.open(path, os.O_RDWR)
+        buf = b""
+        while True:
+            buf += os.read(fd, 65536)
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                with open(self.path("played"), "a", encoding="utf-8") as f:
+                    f.write(line.decode("utf-8", "replace") + "\n")
+
+    def _meter(self):
+        s = socket.socket(socket.AF_UNIX)
+        s.bind(self.path("prudynt.sock"))
+        s.listen(4)
+        while True:
+            c, _ = s.accept()
+            c.recv(64)
+            c.sendall(self.metrics.encode())
+            c.close()
+
+    def played(self):
+        return read(self.path("played")).splitlines()
+
+    def calls(self):
+        return read(self.path("calls")).splitlines()
+
+    def conf(self):
+        return read(self.path("etc", "burbumara.conf"))
+
+    def start(self):
+        self.proc = subprocess.Popen([self.path("agente")], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def stop(self, kill=False):
+        if self.proc:
+            (self.proc.kill if kill else self.proc.terminate)()
+            self.proc.wait()
+            self.proc = None
+
+
+class HA:
+    """One Home Assistant connection: entities by object id, live states."""
+
+    def __init__(self):
+        self.c = None
+        self.info = None
+        self.ents = {}
+        self.states = {}
+        self.logs = []
+
+    async def connect(self, psk=None, logs=False):
+        last = None
+        for _ in range(50):
+            try:
+                self.c = APIClient("127.0.0.1", 6053, None, noise_psk=psk, client_info="banco")
+                await self.c.connect(login=True)
+                break
+            except (RequiresEncryptionAPIError, InvalidEncryptionKeyAPIError):
+                raise
+            except Exception as e:  # not listening yet
+                last = e
+                await asyncio.sleep(0.1)
+        else:
+            raise last
+        self.info = await self.c.device_info()
+        ents, _ = await self.c.list_entities_services()
+        self.ents = {e.object_id: e for e in ents}
+        self.states = {}
+        self.c.subscribe_states(lambda s: self.states.__setitem__(s.key, s))
+        if logs:
+            self.c.subscribe_logs(lambda m: self.logs.append(m.message.decode("utf-8", "replace")), log_level=LogLevel.LOG_LEVEL_VERY_VERBOSE)
+        await until(lambda: len(self.states) >= sum(1 for e in ents if type(e).__name__ != "ButtonInfo" and e.object_id != "root_pass"), 5)
+        return self
+
+    async def close(self):
+        try:
+            await self.c.disconnect()
+        except Exception:
+            pass
+
+    def key(self, obj):
+        return self.ents[obj].key
+
+    def st(self, obj):
+        s = self.states.get(self.key(obj))
+        return None if s is None or getattr(s, "missing_state", False) else s.state
+
+    def full(self, obj):
+        return self.states.get(self.key(obj))
+
+
+async def main():
+    en = Camera("en")
+    es_ = Camera("es")
+    placa = Camera("placa")
+
+    # 1. Announcement: what Home Assistant sees when it adds the camera.
+    en.start()
+    ha = await HA().connect()
+    i = ha.info
+    check("device: name and friendly name", i.name == "burbumara-en" and i.friendly_name == "BurbuMara en")
+    check("device: model, maker, versions", i.model == "Test camera (T31N)" and i.manufacturer == "BurbuMara"
+          and i.project_name == "BurbuMara.Test camera (T31N)" and i.project_version == "0.1.0" and i.esphome_version)
+    check("device: encryption offered, no key yet", i.api_encryption_supported and i.api_encryption_provisionable)
+    kinds = {}
+    for e in ha.ents.values():
+        kinds[type(e).__name__] = kinds.get(type(e).__name__, 0) + 1
+    # 14 settings less 2 this board lacks (IR level, status LED) and 2 the
+    # media player stands for (speaker switch, speaker volume), and 16 more.
+    check(f"entities: 28 ({len(ha.ents)})", len(ha.ents) == 28)
+    check("entities: no IR level, no LED here", "ir_level" not in ha.ents and "status_led" not in ha.ents)
+    check("entities: speaker is a media player", type(ha.ents["media_speaker"]).__name__ == "MediaPlayerInfo"
+          and "speaker" not in ha.ents and "spk_vol" not in ha.ents and "play" not in ha.ents)
+    mp = ha.ents["media_speaker"]
+    check("media player: MP3 16 kHz mono, announce", [(f.format, f.sample_rate, f.num_channels) for f in mp.supported_formats]
+          == [("mp3", 16000, 1), ("mp3", 16000, 1)] and mp.feature_flags & 1048576 and mp.feature_flags & 512)
+    check("entities: English names", ha.ents["camera"].name == "Camera" and ha.ents["daynight"].name == "Day/night")
+    rp = ha.ents["root_pass"]
+    check("root box: a password text, no state", type(rp).__name__ == "TextInfo" and rp.mode == 1 and rp.min_length == 8
+          and ha.full("root_pass") is not None and ha.full("root_pass").state == "")
+    check("categories: camera main, flip config, wifi diagnostic", ha.ents["camera"].entity_category == 0
+          and ha.ents["flip"].entity_category == 1 and ha.ents["wifi"].entity_category == 2)
+    check("keys: all different", len({e.key for e in ha.ents.values()}) == len(ha.ents))
+
+    # 2. State, from the real burbumara-conf and the image's prudynt.json.
+    check("state: camera ON", ha.st("camera") is True)
+    check("state: day/night Auto", ha.st("daynight") == "Auto")
+    check("state: codec H.265, 640x360", ha.st("codec") == "H.265" and ha.st("detect") == "640x360")
+    check("state: mic volume 80", ha.st("mic_vol") == 80)
+    check("sensors: memory without MemAvailable 18.0", abs((ha.st("memory") or 0) - 18.0) < 0.01)
+    check("sensors: mode Day, no microSD", ha.st("mode") == "Day" and ha.st("sd_card") is False)
+    check("sensors: frame rates 20/0, sound -42 dBFS", ha.st("fps_main") == 20 and ha.st("fps_detect") == 0 and ha.st("sound_level") == -42)
+    check("sensors: last boot is a timestamp", ha.ents["last_boot"].device_class == "timestamp")
+    check("update: offers 0.2.0 over 0.1.0", await until(lambda: ha.full("firmware") is not None and ha.full("firmware").latest_version == "0.2.0")
+          and ha.full("firmware").current_version == "0.1.0" and not ha.full("firmware").release_summary)
+    # WiFi: "lo" is no WiFi to nl80211, so the wireless extensions are what is left.
+    check("wifi: none from a percentage", ha.st("wifi") is None and
+          subprocess.run([en.path("agente"), "--wifi"], capture_output=True, text=True).stdout.strip() == "unknown")
+    with open(en.path("wireless"), "w") as f:
+        f.write("Inter-| sta-|   Quality        |\n face | tus | link level noise |\n    lo: 0000   80.  -56.    0.       0      0\n")
+
+    # 3. Commands, as Home Assistant sends them.
+    ha.c.number_command(ha.key("mic_vol"), 55.0)
+    check("number: mic volume 55", await until(lambda: ha.st("mic_vol") == 55))
+    check("number: kept in prudynt.user", '"mic_vol": 55' in read(en.path("etc", "prudynt.user.json")).replace(":55", ": 55"))
+    ha.c.number_command(ha.key("mic_vol"), 500.0)
+    ha.c.number_command(ha.key("mic_vol"), float("nan"))
+    await asyncio.sleep(1)
+    check("number: out of range and NaN ignored", ha.st("mic_vol") == 55)
+    ha.c.select_command(ha.key("daynight"), "Night")
+    check("select: night", await until(lambda: ha.st("daynight") == "Night"))
+    check("select: daynight forced", "daynight night" in en.calls())
+    ha.c.select_command(ha.key("daynight"), "Foo")
+    await asyncio.sleep(1)
+    check("select: unknown option ignored", ha.st("daynight") == "Night")
+    ha.c.switch_command(ha.key("flip"), True)
+    check("switch: flip ON", await until(lambda: ha.st("flip") is True))
+    ha.c.switch_command(0x12345678, True)
+    await asyncio.sleep(1)
+    ha.c.switch_command(ha.key("flip"), False)
+    check("unknown key ignored, still answering", await until(lambda: ha.st("flip") is False))
+    ha.c.switch_command(ha.key("flip"), True)
+    await until(lambda: ha.st("flip") is True)
+
+    # 3b. Access: IPv6 and the root password (by stdin, never sent back).
+    check("state: IPv6 OFF by default", ha.st("ipv6") is False)
+    ha.c.switch_command(ha.key("ipv6"), True)
+    check("switch: IPv6 ON", await until(lambda: ha.st("ipv6") is True))
+    ha.c.switch_command(ha.key("ipv6"), False)
+    check("switch: IPv6 OFF again", await until(lambda: ha.st("ipv6") is False))
+    ha.c.text_command(ha.key("root_pass"), "Desde.HA-123")
+    check("root pass: set from HA", await until(lambda: read(en.path("etc", "shadow")).strip() == "root:Desde.HA-123"))
+    ha.c.text_command(ha.key("root_pass"), "corta")
+    ha.c.text_command(ha.key("root_pass"), "con espacios dentro")
+    await asyncio.sleep(1)
+    check("root pass: bad ones refused", read(en.path("etc", "shadow")).strip() == "root:Desde.HA-123")
+    check("root pass: never sent back", all("Desde.HA" not in str(s) for s in ha.states.values()))
+
+    # 3c. The speaker: a media player, and the chime.
+    url = "https://ha.local/api/esphome/ffmpeg_proxy/abc/def.mp3"
+    ha.c.media_player_command(ha.key("media_speaker"), media_url=url)
+    check("media: URL to the player", await until(lambda: f"PLAY url={url}" in en.played(), 5))
+    check("media: playing", await until(lambda: ha.st("media_speaker") == MediaPlayerState.PLAYING, 5))
+    en.metrics = en.metrics.replace("speaker_active 0", "speaker_active 1")
+    check("talk: ON while audible", await until(lambda: ha.st("talk") is True, 8))
+    en.metrics = en.metrics.replace("speaker_active 1", "speaker_active 0")
+    check("media: idle once quiet", await until(lambda: ha.st("media_speaker") == MediaPlayerState.IDLE, 8))
+    check("talk: OFF again", ha.st("talk") is False)
+    long_url = "https://ha.local/api/media?authSig=" + "x" * 1500
+    ha.c.media_player_command(ha.key("media_speaker"), media_url=long_url, announcement=True)
+    check("media: 1.5 KB URL, announcing", await until(lambda: f"PLAY url={long_url}" in en.played(), 5)
+          and await until(lambda: ha.st("media_speaker") == MediaPlayerState.ANNOUNCING, 5))
+    n = len(en.played())
+    for bad in ("http://ha.local/a.mp3 vol=100", "ftp://ha.local/a.mp3", "http://ha.local/a.mp3\nSTOP",
+                "https://ha.local/" + "y" * 2100):
+        ha.c.media_player_command(ha.key("media_speaker"), media_url=bad)
+    await asyncio.sleep(1)
+    check("media: spaces, newlines, non-http, too long ignored", len(en.played()) == n)
+    ha.c.media_player_command(ha.key("media_speaker"), command=MediaPlayerCommand.STOP)
+    check("media: stop to the control pipe", await until(lambda: "STOP" in en.played(), 5)
+          and await until(lambda: ha.st("media_speaker") == MediaPlayerState.IDLE, 5))
+    # 0.8, not the factory 60 (0.6): a check already true before the command
+    # would measure nothing.
+    ha.c.media_player_command(ha.key("media_speaker"), volume=0.8)
+    check("media: volume 0.8 = SPK_VOL 90", await until(lambda: re.search(r'"spk_vol":\s*90\b', read(en.path("etc", "prudynt.user.json"))))
+          and await until(lambda: abs((ha.full("media_speaker").volume or 0) - 0.8) < 0.01))
+    ha.c.media_player_command(ha.key("media_speaker"), command=MediaPlayerCommand.MUTE)
+    check("media: mute = speaker off", await until(lambda: ha.full("media_speaker").muted is True))
+    ha.c.media_player_command(ha.key("media_speaker"), command=MediaPlayerCommand.UNMUTE)
+    check("media: unmute", await until(lambda: ha.full("media_speaker").muted is False))
+    ha.c.button_command(ha.key("chime"))
+    check("chime: the chime file", await until(lambda: f"PLAY path={en.path('timbre.wav')}" in en.played(), 5))
+
+    # 4. The Camera switch: standby.
+    open(en.path("calls"), "w").close()
+    # The real init script leaves prudynt running with the agent's pipe as
+    # its stdout (seen 12-12-2026: the agent hung reading it): so does this one.
+    with open(en.path("etc", "init.d", "S31prudynt"), "w") as f:
+        f.write('#!/bin/sh\necho "S31prudynt $*" >>"$ROOT/calls"\n[ "$1" = start ] && { sleep 600 & }\nexit 0\n')
+    ha.c.switch_command(ha.key("camera"), False)
+    check("camera OFF: state", await until(lambda: ha.st("camera") is False))
+    check("camera OFF: video stopped", "S31prudynt stop" in en.calls() and os.path.exists(en.path("run", "burbumara", "standby")))
+    check("camera OFF: mode Standby, media off", await until(lambda: ha.st("mode") == "Standby")
+          and await until(lambda: ha.st("media_speaker") == MediaPlayerState.OFF))
+    check("camera OFF: no frame rates", ha.st("fps_main") is None and ha.st("sound_level") is None)
+    n = len(en.played())
+    ha.c.button_command(ha.key("chime"))
+    await asyncio.sleep(1)
+    check("camera OFF: speaker ignored", len(en.played()) == n)
+    ha.c.switch_command(ha.key("camera"), True)
+    check("camera ON: video started", await until(lambda: "S31prudynt start" in en.calls())
+          and not os.path.exists(en.path("run", "burbumara", "standby")))
+    check("camera ON: state, daemon left running", await until(lambda: ha.st("camera") is True))
+    ha.c.switch_command(ha.key("camera"), False)
+    check("camera ON: agent still answers", await until(lambda: ha.st("camera") is False))
+    ha.c.switch_command(ha.key("camera"), True)
+    check("camera ON: and back on", await until(lambda: ha.st("camera") is True))
+    check("wifi: -56 dBm from the wireless extensions", await until(lambda: ha.st("wifi") == -56, 70)
+          and subprocess.run([en.path("agente"), "--wifi"], capture_output=True, text=True).stdout.strip() == "-56 dBm")
+
+    # 5. Firmware update and restart.
+    ha.c.update_command(ha.key("firmware"), UpdateCommand.INSTALL)
+    check("update: installer told the version", await until(lambda: "ota install https://rel.test/v0.2.0" in en.calls(), 5))
+    check("update: in progress shown", await until(lambda: ha.full("firmware").in_progress is True, 5))
+    ha.c.button_command(ha.key("restart"))
+    ha.c.number_command(ha.key("mic_vol"), 33.0)
+    check("update: restart and settings ignored meanwhile", await until(lambda: ha.full("firmware").in_progress is False)
+          and "reboot" not in en.calls() and ha.st("mic_vol") == 55)
+    check("update: failure shown with code", await until(lambda: re.search("damaged.*042-001-141-065", ha.full("firmware").release_summary or "")))
+    with open(en.path("latest.json"), "w") as f:
+        f.write('{"tag_name": "v0.3.0", "name": "BurbuMara 0.3.0"}')
+    ha.c.update_command(ha.key("firmware"), UpdateCommand.CHECK)
+    check("check: new latest at once", await until(lambda: ha.full("firmware").latest_version == "0.3.0"))
+    with open(en.path("latest.json"), "w") as f:
+        f.write('{"tag_name": "v0.4.0", "name": "BurbuMara 0.4.0"}')
+    ha.c.button_command(ha.key("check_update"))
+    await asyncio.sleep(2)
+    check("check: once a minute", ha.full("firmware").latest_version == "0.3.0")
+    check("test versions: OFF by default", ha.st("test_versions") is False)
+    ha.c.switch_command(ha.key("test_versions"), True)
+    check("test versions ON: kept", await until(lambda: ha.st("test_versions") is True) and "TEST_VERSIONS=on" in en.conf())
+    check("test versions ON: offers 0.5.0", await until(lambda: ha.full("firmware").latest_version == "0.5.0")
+          and ha.full("firmware").release_url.endswith("/releases/tag/v0.5.0"))
+    ha.c.switch_command(ha.key("test_versions"), False)
+    check("test versions OFF: stable again", await until(lambda: ha.full("firmware").latest_version == "0.4.0"))
+
+    # 6. Logs: Home Assistant follows them.
+    await ha.close()
+    ha = await HA().connect(logs=True)
+    ha.c.media_player_command(ha.key("media_speaker"), media_url="ftp://x")
+    check("logs: a refused URL is told", await until(lambda: any("not an http(s) URL" in l for l in ha.logs), 5))
+
+    # 7. The encryption key: Home Assistant hands it over (zero key), then
+    # only that key gets in; the agent keeps it across a restart.
+    await ha.close()
+    ha = await HA().connect(psk=ZERO)
+    key = base64.b64encode(os.urandom(32)).decode()
+    ok = await ha.c.noise_encryption_set_key(key.encode())
+    check("key: accepted over the zero key", ok is True)
+    check("key: kept in burbumara.conf, 600", f"API_KEY={key}" in en.conf() and
+          oct(os.stat(en.path("etc", "burbumara.conf")).st_mode & 0o777) == "0o600")
+    check("key: never in the camera's log", key not in read(en.path("log")))
+    await ha.close()
+    ha = await HA().connect(psk=key)
+    check("key: in with it, no longer provisionable", ha.info.api_encryption_provisionable is False)
+    await ha.close()
+    try:
+        await HA().connect()
+        check("key: plaintext refused", False)
+    except RequiresEncryptionAPIError:
+        check("key: plaintext refused (asks for the key)", True)
+    try:
+        await HA().connect(psk=base64.b64encode(os.urandom(32)).decode())
+        check("key: a wrong key refused", False)
+    except InvalidEncryptionKeyAPIError:
+        check("key: a wrong key refused", True)
+    en.stop()
+    en.start()
+    ha = await HA().connect(psk=key)
+    check("key: still there after a restart", ha.info.name == "burbumara-en")
+    ok = await ha.c.noise_encryption_set_key(b"")
+    check("key: cleared", ok is True and "API_KEY" not in en.conf())
+    await ha.close()
+    ha = await HA().connect(psk=ZERO)
+    check("key: provisionable again", ha.info.api_encryption_provisionable is True)
+
+    # 8. mDNS: Home Assistant's zeroconf finds it, with an ESPHome's TXT.
+    found = []
+    az = AsyncZeroconf()
+    AsyncServiceBrowser(az.zeroconf, "_esphomelib._tcp.local.",
+                        handlers=[lambda zeroconf, service_type, name, state_change:
+                                  found.append(name) if state_change is ServiceStateChange.Added else None])
+    check("mdns: found", await until(lambda: "burbumara-en._esphomelib._tcp.local." in found, 10))
+    info = AsyncServiceInfo("_esphomelib._tcp.local.", "burbumara-en._esphomelib._tcp.local.")
+    await info.async_request(az.zeroconf, 3000)
+    txt = {k.decode(): (v or b"").decode() for k, v in info.properties.items()}
+    check("mdns: port 6053, address", info.port == 6053 and info.parsed_addresses())
+    check("mdns: TXT of an ESPHome without a key", txt.get("friendly_name") == "BurbuMara en" and txt.get("mac") == "000000000000"
+          and txt.get("api_encryption_supported") == "Noise_NNpsk0_25519_ChaChaPoly_SHA256" and txt.get("api_provisioning") == "zero-psk")
+    await az.async_close()
+
+    # 9. Restart from Home Assistant.
+    ha.c.button_command(ha.key("restart"))
+    check("restart: reboot asked", await until(lambda: "reboot" in en.calls(), 5))
+    await ha.close()
+
+    # 10. The agent dies: Home Assistant sees the connection go at once.
+    en.stop()
+    en.start()
+    ha = await HA().connect()
+    en.stop(kill=True)
+    try:
+        await asyncio.wait_for(ha.c.ping(), 5)
+        check("agent gone: noticed", False)
+    except Exception:
+        check("agent gone: noticed", True)
+
+    # 11. Spanish names; commands use the Spanish options.
+    es_.start()
+    ha = await HA().connect()
+    check("es: names in Spanish", ha.ents["camera"].name == "Cámara" and ha.ents["media_speaker"].name == "Altavoz")
+    check("es: friendly name, entity id stays", ha.info.friendly_name == "BurbuMara es")
+    ha.c.select_command(ha.key("daynight"), "Noche")
+    check("es: select by Spanish option", await until(lambda: ha.st("daynight") == "Noche"))
+    check("es: last good update shown", ha.full("firmware").release_summary == "Última actualización: 0.1.0, el 2026-12-10.")
+    with open(es_.path("ota.next"), "w") as f:
+        f.write("2026-12-11T10:00:00Z error 042-001-141-999 something new\n")
+    ha.c.update_command(ha.key("firmware"), UpdateCommand.INSTALL)
+    check("es: unknown code shown as 000", await until(lambda: re.search("sin catalogar.*042-001-141-000", ha.full("firmware").release_summary or "")))
+    rss = read(f"/proc/{es_.proc.pid}/status")
+    m = re.search(r"VmRSS:\s+(\d+)", rss)
+    print(f"      (agent resident memory here: {m.group(1) if m else '?'} kB)")
+    await ha.close()
+    es_.stop()
+
+    # 12. A board with dimmable infrared LEDs and a status LED, and a microSD card.
+    placa.start()
+    ha = await HA().connect()
+    check("placa: IR level and LED shown", "ir_level" in ha.ents and "status_led" in ha.ents
+          and type(ha.ents["ir_level"]).__name__ == "NumberInfo")
+    check("placa: IR level 100, LED OFF", ha.st("ir_level") == 100 and ha.st("status_led") is False)
+    check("placa: microSD card in", ha.st("sd_card") is True)
+    ha.c.number_command(ha.key("ir_level"), 40)
+    check("placa: IR level 40", await until(lambda: ha.st("ir_level") == 40) and "IR_LEVEL=40" in placa.conf())
+    ha.c.number_command(ha.key("ir_level"), 0)
+    ha.c.number_command(ha.key("ir_level"), 101)
+    await asyncio.sleep(1)
+    check("placa: IR level out of range", ha.st("ir_level") == 40)
+    ha.c.switch_command(ha.key("status_led"), True)
+    check("placa: status LED ON", await until(lambda: ha.st("status_led") is True) and "STATUS_LED=on" in placa.conf())
+    await ha.close()
+    placa.stop()
+
+    print("---")
+    print("ALL OK" if fails == 0 else f"{fails} FAILED")
+    return fails
+
+
+sys.exit(1 if asyncio.run(main()) else 0)

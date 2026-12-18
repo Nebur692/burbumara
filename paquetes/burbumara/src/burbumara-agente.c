@@ -1,37 +1,31 @@
 /*
- * burbumara-agente: the camera in Home Assistant, over MQTT.
+ * burbumara-agente: the camera in Home Assistant, through the ESPHome
+ * native API.
  *
- * One small resident process with its own MQTT 3.1.1 client (no library, no
- * helper processes while idle). It announces every entity with a single
- * device discovery message, publishes their state, and turns commands from
- * Home Assistant into "burbumara-conf set KEY VALUE", the one place that
- * checks and applies settings. Firmware updates come from the project's
- * GitHub releases.
+ * One small resident process. It speaks the protocol an ESPHome device
+ * speaks (esphome/api.c, encrypted with Noise), announces itself by mDNS
+ * (esphome/mdns.c), so Home Assistant adds it with its ESPHome integration,
+ * and turns commands from Home Assistant into "burbumara-conf set KEY VALUE",
+ * the one place that checks and applies settings. Firmware updates come
+ * from the project's GitHub releases. Video for Frigate is not its
+ * business: RTSP, from prudynt.
  *
- * Topics (BASE = burbumara/<device id>):
- *   BASE/availability       online / offline (last will)
- *   BASE/state              settings, JSON, retained
- *   BASE/sensors            diagnostics, JSON, retained, every minute if changed
- *   BASE/update             firmware versions, JSON, retained
- *   BASE/set/<entity>       commands from Home Assistant
- *   BASE/cmd/restart        PRESS: reboot the camera
- *   BASE/cmd/update         install: start the firmware update
- *   BASE/cmd/play           an http(s) URL for the speaker
- *   BASE/cmd/chime          PRESS: the chime;  BASE/cmd/stop  PRESS: silence
- *   BASE/talk               ON while the speaker plays (two-way talk), retained
+ * Everything runs in one poll() loop; what may take seconds (a setting that
+ * restarts the video, the update check) runs as a child process read in
+ * that same loop, so the loop never waits.
  *
  * BurbuMara (c) Nebur692 - GPL-2.0
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
+#include <ctype.h>
 #include <errno.h>
 #include <linux/genetlink.h>
 #include <linux/netlink.h>
 #include <fcntl.h>
+#include <math.h>
 #include <net/if.h>
-#include <netdb.h>
 #include <netinet/in.h>
-#include <netinet/tcp.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -48,6 +42,10 @@
 #include <syslog.h>
 #include <time.h>
 #include <unistd.h>
+
+#include "esphome/api.h"
+#include "esphome/mdns.h"
+#include "esphome/pb.h"
 
 #ifndef BURBUMARA_REPO
 #define BURBUMARA_REPO "Nebur692/burbumara"
@@ -88,6 +86,12 @@
 #ifndef WIFI_IF
 #define WIFI_IF       "wlan0"
 #endif
+#ifndef MDNS_IF
+#define MDNS_IF       WIFI_IF
+#endif
+#ifndef HOSTNAME_FILE
+#define HOSTNAME_FILE "/etc/hostname"
+#endif
 #ifndef WIRELESS_FILE
 #define WIRELESS_FILE "/proc/net/wireless"
 #endif
@@ -105,6 +109,9 @@
 #ifndef REBOOT_CMD
 #define REBOOT_CMD    "/sbin/reboot"
 #endif
+#ifndef CURL_CMD
+#define CURL_CMD      "/usr/bin/curl"
+#endif
 #ifndef FIRST_CHECK
 #define FIRST_CHECK   60            /* first update check, s after start */
 #endif
@@ -117,21 +124,28 @@
 #ifndef CHIME_FILE
 #define CHIME_FILE    "/usr/share/burbumara/timbre.wav"
 #endif
-#define KEEPALIVE     60
-#define SENSOR_EVERY  60
-#define TALK_EVERY    2             /* s between looks at "is the speaker playing" */
-#define PLAY_URL_MAX  255
+#define SENSOR_EVERY  60            /* s: the diagnostics */
+#define SOUND_EVERY   5             /* s: the sound level and the speaker */
+/* Home Assistant's URLs for the speaker (its ffmpeg proxy, signed media
+ * links) are long; prudynt takes a command line up to 4 KiB (0110). */
+#define PLAY_URL_MAX  2048
 #define UPDATE_EVERY  (6 * 3600)
+/* The ESPHome version whose API the camera speaks (api.proto of it). */
+#define ESPHOME_VERSION "2026.12.0"
 
 /* ------------------------------------------------------------------ */
 /* Small helpers                                                       */
 
+/* To the system log, and to Home Assistant when it follows the logs. */
 static void lg(int prio, const char *fmt, ...)
 {
+	char line[512];
 	va_list ap;
 	va_start(ap, fmt);
-	vsyslog(prio, fmt, ap);
+	vsnprintf(line, sizeof line, fmt, ap);
 	va_end(ap);
+	syslog(prio, "%s", line);
+	es_log(prio <= LOG_ERR ? ES_LOG_ERROR : prio == LOG_WARNING ? ES_LOG_WARN : prio <= LOG_INFO ? ES_LOG_INFO : ES_LOG_DEBUG, line);
 }
 
 static time_t mono(void)
@@ -140,45 +154,6 @@ static time_t mono(void)
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 	return ts.tv_sec;
 }
-
-/* Growable string. */
-typedef struct { char *s; size_t n, cap; } buf_t;
-
-static void bput(buf_t *b, const char *s, size_t n)
-{
-	if (b->n + n + 1 > b->cap) {
-		size_t c = b->cap ? b->cap * 2 : 1024;
-		while (c < b->n + n + 1) c *= 2;
-		char *p = realloc(b->s, c);
-		if (!p) { lg(LOG_ERR, "E-agente: out of memory"); exit(1); }
-		b->s = p; b->cap = c;
-	}
-	memcpy(b->s + b->n, s, n);
-	b->n += n;
-	b->s[b->n] = 0;
-}
-
-static void bprintf(buf_t *b, const char *fmt, ...)
-{
-	/* Never truncates: a cut line would break the JSON it belongs to. */
-	char tmp[512], *big = NULL;
-	va_list ap;
-	va_start(ap, fmt);
-	int n = vsnprintf(tmp, sizeof tmp, fmt, ap);
-	va_end(ap);
-	if (n < 0) return;
-	if ((size_t)n >= sizeof tmp) {
-		big = malloc((size_t)n + 1);
-		if (!big) { lg(LOG_ERR, "E-agente: out of memory"); exit(1); }
-		va_start(ap, fmt);
-		vsnprintf(big, (size_t)n + 1, fmt, ap);
-		va_end(ap);
-	}
-	bput(b, big ? big : tmp, (size_t)n);
-	free(big);
-}
-
-static void bclear(buf_t *b) { b->n = 0; if (b->s) b->s[0] = 0; }
 
 /* Copy a string, cut to fit (snprintf "%s" does the same, but gcc -Os warns). */
 static void scopy(char *d, size_t size, const char *s)
@@ -326,9 +301,12 @@ static int run(char *const argv[], char *out, size_t size) { return run_in(argv,
 /* Settings and identity                                               */
 
 static struct {
-	char host[128], port[8], user[128], pass[128];
 	int es;                       /* entity names in Spanish */
-	char id[32], base[64], mac[18], name[64], model[96], version[32];
+	/* name: the ESPHome device name (the hostname: a-z, 0-9, '-');
+	 * friendly: what Home Assistant shows; mac: AA:BB:..., hex: aabb... */
+	char name[32], friendly[64], mac[18], hex[13], model[96], version[32];
+	uint8_t key[NOISE_KEY];
+	int has_key;
 } C;
 
 static void load_identity(void)
@@ -336,30 +314,45 @@ static void load_identity(void)
 	char text[4096], v[128];
 
 	if (read_file(CONF_FILE, text, sizeof text) < 0) text[0] = 0;
-	C.host[0] = 0;
-	kv_get(text, "MQTT_HOST", C.host, sizeof C.host);
-	strcpy(C.port, "1883");
-	kv_get(text, "MQTT_PORT", C.port, sizeof C.port);
-	C.user[0] = C.pass[0] = 0;
-	kv_get(text, "MQTT_USER", C.user, sizeof C.user);
-	kv_get(text, "MQTT_PASS", C.pass, sizeof C.pass);
 	C.es = kv_get(text, "LANGUAGE", v, sizeof v) && !strcmp(v, "es");
+	/* The key Home Assistant gave: base64 of 32 bytes, or none yet. */
+	C.has_key = kv_get(text, "API_KEY", v, sizeof v) &&
+		es_base64_decode(v, C.key, sizeof C.key) == NOISE_KEY;
+	noise_wipe(v, sizeof v);
 
 	strcpy(C.mac, "00:00:00:00:00:00");
 	if (read_file("/sys/class/net/" WIFI_IF "/address", v, sizeof v) > 0) {
 		v[strcspn(v, "\n")] = 0;
-		if (strlen(v) == 17) strcpy(C.mac, v);
+		if (strlen(v) == 17) scopy(C.mac, sizeof C.mac, v);
 	}
-	char hex[7];
-	snprintf(hex, sizeof hex, "%c%c%c%c%c%c", C.mac[9], C.mac[10], C.mac[12],
-		 C.mac[13], C.mac[15], C.mac[16]);
-	snprintf(C.id, sizeof C.id, "burbumara_%s", hex);
-	snprintf(C.base, sizeof C.base, "burbumara/%s", C.id);
+	for (int i = 0, o = 0; C.mac[i]; i++) {
+		if (C.mac[i] == ':') continue;
+		C.hex[o++] = (char)tolower((unsigned char)C.mac[i]);
+		C.mac[i] = (char)toupper((unsigned char)C.mac[i]);
+		C.hex[o] = 0;
+	}
 
-	if (read_file("/etc/hostname", v, sizeof v) > 0) v[strcspn(v, "\n")] = 0;
-	else strcpy(v, C.id);
-	scopy(C.name, sizeof C.name, v);
-	clean(C.name);
+	/* The ESPHome name rules: lowercase letters, digits and '-', 31 at most. */
+	if (read_file(HOSTNAME_FILE, v, sizeof v) <= 0) snprintf(v, sizeof v, "burbumara-%.6s", C.hex + 6);
+	v[strcspn(v, "\n")] = 0;
+	size_t o = 0;
+	for (const char *p = v; *p && o < sizeof C.name - 1; p++) {
+		char c = (char)tolower((unsigned char)*p);
+		C.name[o++] = (isalnum((unsigned char)c) || c == '-') ? c : '-';
+	}
+	C.name[o] = 0;
+	if (!o) snprintf(C.name, sizeof C.name, "burbumara-%.6s", C.hex + 6);
+
+	/* "burbumara-ventana" is shown as "BurbuMara ventana": the entity ids
+	 * Home Assistant makes from it stay those of the MQTT days
+	 * (switch.burbumara_ventana_camara). */
+	if (!kv_get(text, "FRIENDLY_NAME", C.friendly, sizeof C.friendly) || !C.friendly[0]) {
+		if (!strncmp(C.name, "burbumara-", 10) && C.name[10])
+			snprintf(C.friendly, sizeof C.friendly, "BurbuMara %.21s", C.name + 10);
+		else
+			scopy(C.friendly, sizeof C.friendly, C.name);
+	}
+	clean(C.friendly);
 
 	strcpy(C.model, "BurbuMara camera");
 	if (read_file(OS_RELEASE, text, sizeof text) > 0)
@@ -437,31 +430,6 @@ static void refresh_conf_state(void)
 		lg(LOG_WARNING, "E-agente: could not read the settings");
 }
 
-static void state_json(buf_t *b)
-{
-	char v[64];
-	bput(b, "{", 1);
-	for (size_t i = 0; i < NENTS; i++) {
-		const ent_t *e = &ENTS[i];
-		if (!kv_get(conf_state, e->key, v, sizeof v)) continue;
-		clean(v);
-		if (b->n > 1) bput(b, ",", 1);
-		if (e->kind == SWITCH) {
-			int on = !strcmp(v, "on") || !strcmp(v, "1");
-			if (e->invert) on = !on;
-			bprintf(b, "\"%s\":\"%s\"", e->obj, on ? "ON" : "OFF");
-		} else if (e->kind == SELECT) {
-			const char *l = NULL;
-			for (int k = 0; k < 4 && e->values[k]; k++)
-				if (!strcmp(v, e->values[k])) l = lab(e, k);
-			if (l) bprintf(b, "\"%s\":\"%s\"", e->obj, l);
-			else bprintf(b, "\"%s\":null", e->obj);
-		} else {
-			bprintf(b, "\"%s\":%d", e->obj, atoi(v));
-		}
-	}
-	bput(b, "}", 1);
-}
 
 /* ------------------------------------------------------------------ */
 /* Diagnostics                                                         */
@@ -659,26 +627,44 @@ static int wifi_dbm(int *dbm)
 	return 0;
 }
 
-static void sensors_json(buf_t *b)
+/* ------------------------------------------------------------------ */
+/* Readings                                                            */
+
+typedef struct {
+	int wifi, has_wifi;
+	char ip[INET_ADDRSTRLEN];
+	double memory;
+	int has_memory;
+	char boot[32];
+	int restarts, sd;
+} slow_t;
+
+typedef struct {
+	int standby, has_video, fps0, fps1, has_sound;
+	double sound;
+	int speaking;
+	const char *mode;
+} fast_t;
+
+static slow_t SL;
+static fast_t FA;
+
+/* What changes slowly, read once a minute. */
+static void read_slow(void)
 {
 	char t[2048];
-	bput(b, "{", 1);
+	slow_t s = {0};
 
-	int dbm;
-	if (wifi_dbm(&dbm)) bprintf(b, "\"wifi\":%d", dbm);
+	s.has_wifi = wifi_dbm(&s.wifi);
 
-	/* IP address. */
-	int s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-	if (s >= 0) {
+	int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+	if (fd >= 0) {
 		struct ifreq ifr;
 		memset(&ifr, 0, sizeof ifr);
 		scopy(ifr.ifr_name, sizeof ifr.ifr_name, WIFI_IF);
-		if (ioctl(s, SIOCGIFADDR, &ifr) == 0) {
-			if (b->n > 1) bput(b, ",", 1);
-			bprintf(b, "\"ip\":\"%s\"",
-				inet_ntoa(((struct sockaddr_in *)&ifr.ifr_addr)->sin_addr));
-		}
-		close(s);
+		if (ioctl(fd, SIOCGIFADDR, &ifr) == 0)
+			inet_ntop(AF_INET, &((struct sockaddr_in *)&ifr.ifr_addr)->sin_addr, s.ip, sizeof s.ip);
+		close(fd);
 	}
 
 	/* Free memory, MB. MemAvailable if the kernel has it; the 3.10 kernels
@@ -691,10 +677,7 @@ static void sensors_json(buf_t *b)
 			long ca = meminfo(t, "Cached:"), sh = meminfo(t, "Shmem:");
 			if (fr >= 0) kb = fr + (bu > 0 ? bu : 0) + (ca > 0 ? ca : 0) - (sh > 0 ? sh : 0);
 		}
-		if (kb >= 0) {
-			if (b->n > 1) bput(b, ",", 1);
-			bprintf(b, "\"memory\":%.1f", kb / 1024.0);
-		}
+		if (kb >= 0) { s.memory = kb / 1024.0; s.has_memory = 1; }
 	}
 
 	/* Last boot, once the clock has been set. */
@@ -702,73 +685,186 @@ static void sensors_json(buf_t *b)
 		boot_epoch = time(NULL) - (time_t)atol(t);
 	if (boot_epoch) {
 		struct tm tm;
-		char iso[32];
 		gmtime_r(&boot_epoch, &tm);
-		strftime(iso, sizeof iso, "%Y-%m-%dT%H:%M:00+00:00", &tm);
-		if (b->n > 1) bput(b, ",", 1);
-		bprintf(b, "\"last_boot\":\"%s\"", iso);
-	}
-
-	/* Video: frames per second of each stream, while someone watches it. */
-	int standby = access(RUN_DIR "/standby", F_OK) == 0;
-	char m[4096];
-	if (!standby && prudynt_metrics(m, sizeof m) > 0) {
-		int f0 = metric(m, "prudynt_stream_fps", 0), f1 = metric(m, "prudynt_stream_fps", 1);
-		int a0 = metric(m, "burbumara_stream_active", 0), a1 = metric(m, "burbumara_stream_active", 1);
-		if (b->n > 1) bput(b, ",", 1);
-		bprintf(b, "\"fps_main\":%d,\"fps_detect\":%d", a0 == 0 ? 0 : (f0 < 0 ? 0 : f0),
-			a1 == 0 ? 0 : (f1 < 0 ? 0 : f1));
-		/* Microphone level, dBFS (prudynt's BurbuMara metric). */
-		const char *p = strstr(m, "burbumara_mic_level_dbfs ");
-		if (p) {
-			double db = atof(p + 25);
-			if (db < -99) db = -99;
-			bprintf(b, ",\"sound_level\":%.0f", db);
-		}
+		strftime(s.boot, sizeof s.boot, "%Y-%m-%dT%H:%M:00+00:00", &tm);
 	}
 
 	/* Video restarts by the watchdog since boot (one line each). */
-	int restarts = 0;
 	if (read_file(RUN_DIR "/restarts", t, sizeof t) > 0)
-		for (char *p = t; *p; p++) restarts += *p == '\n';
-	if (b->n > 1) bput(b, ",", 1);
-	bprintf(b, "\"video_restarts\":%d", restarts);
+		for (char *p = t; *p; p++) s.restarts += *p == '\n';
 
-	/* Mode right now. */
-	const char *mode;
-	if (standby) mode = nm("Standby", "Reposo");
-	else if (read_file(MODE_FILE, t, sizeof t) > 0 && !strncmp(t, "night", 5)) mode = nm("Night", "Noche");
-	else mode = nm("Day", "Día");
-	bprintf(b, ",\"mode\":\"%s\"", mode);
+	/* The microSD card: the kernel's block device, there while a card is in. */
+	struct stat st;
+	s.sd = stat(SD_BLOCK, &st) == 0;
+	SL = s;
+}
 
-	/* The microSD card: the kernel's block device, there while a card is in
-	 * (any camera; the slot's own detect pin is the driver's business). */
-	struct stat sd;
-	bprintf(b, ",\"sd_card\":\"%s\"", stat(SD_BLOCK, &sd) == 0 ? "ON" : "OFF");
+/* What Home Assistant should see within seconds. */
+static void read_fast(void)
+{
+	char t[64], m[4096];
+	fast_t f = {0};
+	f.standby = access(RUN_DIR "/standby", F_OK) == 0;
+	if (!f.standby && prudynt_metrics(m, sizeof m) > 0) {
+		/* Frames per second of each stream, while someone watches it. */
+		int f0 = metric(m, "prudynt_stream_fps", 0), f1 = metric(m, "prudynt_stream_fps", 1);
+		int a0 = metric(m, "burbumara_stream_active", 0), a1 = metric(m, "burbumara_stream_active", 1);
+		f.has_video = 1;
+		f.fps0 = a0 == 0 ? 0 : (f0 < 0 ? 0 : f0);
+		f.fps1 = a1 == 0 ? 0 : (f1 < 0 ? 0 : f1);
+		/* Microphone level, dBFS (prudynt's BurbuMara metric). */
+		const char *p = strstr(m, "burbumara_mic_level_dbfs ");
+		if (p) {
+			f.sound = atof(p + 25);
+			if (f.sound < -99) f.sound = -99;
+			f.sound = round(f.sound);
+			f.has_sound = 1;
+		}
+		/* Speaking: the speaker played something audible a moment ago. */
+		p = strstr(m, "burbumara_speaker_active ");
+		f.speaking = p && atoi(p + 25) == 1;
+	}
+	if (f.standby) f.mode = nm("Standby", "Reposo");
+	else if (read_file(MODE_FILE, t, sizeof t) > 0 && !strncmp(t, "night", 5)) f.mode = nm("Night", "Noche");
+	else f.mode = nm("Day", "Día");
+	FA = f;
+}
 
-	bput(b, "}", 1);
+/* ------------------------------------------------------------------ */
+/* Child processes                                                     */
+
+/* A queue of programs run one after the other, read in the main loop: a
+ * setting may restart the video (seconds), the update check waits for
+ * GitHub. The program's stdin gets "in" (a key, a password: never on a
+ * command line), and its output and exit code go to "done". */
+#define JOB_ARGS 8
+#define JOB_OUT  8192
+typedef void (*job_done_t)(int code, const char *out, const char *arg);
+typedef struct {
+	char arg[JOB_ARGS][256];
+	int argc;
+	char in[96];
+	int has_in;
+	job_done_t done;
+} job_t;
+
+static job_t jobs[8];
+static int njobs;
+static pid_t job_pid;
+static int job_fd = -1;
+static char job_out[JOB_OUT];
+static size_t job_n;
+
+static int job_add(job_done_t done, const char *in, ...)
+{
+	if (njobs == (int)(sizeof jobs / sizeof jobs[0])) {
+		lg(LOG_WARNING, "E-agente: too many commands waiting; one dropped");
+		return -1;
+	}
+	job_t *j = &jobs[njobs];
+	memset(j, 0, sizeof *j);
+	va_list ap;
+	va_start(ap, in);
+	for (const char *a; j->argc < JOB_ARGS && (a = va_arg(ap, const char *));)
+		scopy(j->arg[j->argc++], sizeof j->arg[0], a);
+	va_end(ap);
+	if (in) { scopy(j->in, sizeof j->in, in); j->has_in = 1; }
+	j->done = done;
+	njobs++;
+	return 0;
+}
+
+static void job_next(void)
+{
+	if (job_pid || !njobs) return;
+	job_t *j = &jobs[0];
+	int pfd[2], ifd[2] = { -1, -1 };
+	if (pipe2(pfd, O_CLOEXEC) < 0) return;
+	if (j->has_in && pipe2(ifd, O_CLOEXEC) < 0) { close(pfd[0]); close(pfd[1]); return; }
+	pid_t pid = fork();
+	if (pid == 0) {
+		/* Every other descriptor of ours closes on exec: a daemon the
+		 * program starts (prudynt when the camera wakes) must not keep
+		 * our pipe or a client's socket. */
+		char *argv[JOB_ARGS + 1];
+		for (int i = 0; i < j->argc; i++) argv[i] = j->arg[i];
+		argv[j->argc] = NULL;
+		dup2(pfd[1], 1);
+		int nul = open("/dev/null", O_RDWR | O_CLOEXEC);
+		if (nul >= 0) { dup2(j->has_in ? ifd[0] : nul, 0); dup2(nul, 2); }
+		execv(argv[0], argv);
+		_exit(127);
+	}
+	close(pfd[1]);
+	if (j->has_in) {
+		close(ifd[0]);
+		if (pid > 0) {
+			/* A short line: it fits the pipe, so it never blocks. */
+			size_t l = strlen(j->in);
+			if (write(ifd[1], j->in, l) != (ssize_t)l || write(ifd[1], "\n", 1) != 1) {}
+		}
+		close(ifd[1]);
+		noise_wipe(j->in, sizeof j->in);
+	}
+	if (pid < 0) {
+		close(pfd[0]);
+		memmove(jobs, jobs + 1, (size_t)--njobs * sizeof jobs[0]);
+		return;
+	}
+	fcntl(pfd[0], F_SETFL, O_NONBLOCK);
+	job_pid = pid;
+	job_fd = pfd[0];
+	job_n = 0;
+	job_out[0] = 0;
+}
+
+static void job_read(void)
+{
+	for (;;) {
+		char t[512];
+		ssize_t r = read(job_fd, t, sizeof t);
+		if (r < 0 && errno == EINTR) continue;
+		if (r <= 0) return;
+		size_t c = (size_t)r;
+		if (c > sizeof job_out - 1 - job_n) c = sizeof job_out - 1 - job_n;
+		memcpy(job_out + job_n, t, c);
+		job_n += c;
+		job_out[job_n] = 0;
+	}
+}
+
+/* The program ended: what is in the pipe is read (a daemon it started may
+ * still hold the pipe, and must not hold us), then its callback. */
+static void job_check(void)
+{
+	int st;
+	if (!job_pid || waitpid(job_pid, &st, WNOHANG) != job_pid) return;
+	job_read();
+	close(job_fd);
+	job_fd = -1;
+	job_pid = 0;
+	job_t j = jobs[0];
+	memmove(jobs, jobs + 1, (size_t)--njobs * sizeof jobs[0]);
+	if (j.done) j.done(WIFEXITED(st) ? WEXITSTATUS(st) : -1, job_out, j.argc > 2 ? j.arg[2] : "");
+	job_next();
 }
 
 /* ------------------------------------------------------------------ */
 /* Firmware updates                                                    */
 
 static char latest[32];
-static int updating;
+static pid_t update_pid;
 
-static void check_latest(void)
+static void push_states(void);
+
+static void on_latest(int code, const char *out, const char *arg)
 {
-	char out[8192], tv[8] = "";
-	/* The channel the user chose in Home Assistant: test versions too, or
-	 * only the stable ones (GitHub's "latest"). */
-	kv_get(conf_state, "TEST_VERSIONS", tv, sizeof tv);
-	char *argv[] = { "/usr/bin/curl", "-fsSL", "--max-time", "20",
-		"-H", "Accept: application/vnd.github+json",
-		!strcmp(tv, "on") ? LATEST_TEST_URL : LATEST_URL, NULL };
-	if (run(argv, out, sizeof out) != 0) {
+	(void)arg;
+	if (code != 0) {
 		lg(LOG_INFO, "update check: no answer from GitHub");
 		return;
 	}
-	char *p = strstr(out, "\"tag_name\"");
+	const char *p = strstr(out, "\"tag_name\"");
 	if (!p || !(p = strchr(p + 10, '"'))) return;
 	p++;
 	if (*p == 'v') p++;
@@ -777,6 +873,19 @@ static void check_latest(void)
 	memcpy(latest, p, n);
 	latest[n] = 0;
 	clean(latest);
+	push_states();
+}
+
+static void check_latest(void)
+{
+	char tv[8] = "";
+	/* The channel the user chose in Home Assistant: test versions too, or
+	 * only the stable ones (GitHub's "latest"). */
+	kv_get(conf_state, "TEST_VERSIONS", tv, sizeof tv);
+	job_add(on_latest, NULL, CURL_CMD, "-fsSL", "--max-time", "20", "-H",
+		"Accept: application/vnd.github+json", !strcmp(tv, "on") ? LATEST_TEST_URL : LATEST_URL,
+		(char *)NULL);
+	job_next();
 }
 
 /* The updater leaves its last result in OTA_LAST, one line:
@@ -830,20 +939,9 @@ static void ota_summary(char *out, size_t size)
 		when, msg, code);
 }
 
-static void update_json(buf_t *b)
-{
-	char sum[256];
-	ota_summary(sum, sizeof sum);
-	bprintf(b, "{\"installed_version\":\"%s\",\"latest_version\":\"%s\",\"in_progress\":%s,"
-		"\"release_summary\":\"%s\","
-		"\"release_url\":\"https://github.com/" BURBUMARA_REPO "/releases/tag/v%s\"}",
-		C.version, latest[0] ? latest : C.version, updating ? "true" : "false", sum,
-		latest[0] ? latest : C.version);
-}
-
 static void start_update(void)
 {
-	if (updating) return;
+	if (update_pid) return;
 	if (access(OTA_TOOL, X_OK) != 0) {
 		lg(LOG_ERR, "E-ota 042-001-141-103: this firmware has no updater");
 		return;
@@ -861,258 +959,15 @@ static void start_update(void)
 		else execl(OTA_TOOL, OTA_TOOL, "install", (char *)NULL);
 		_exit(127);
 	}
-	if (pid > 0) { updating = 1; lg(LOG_NOTICE, "firmware update started"); }
+	if (pid > 0) { update_pid = pid; lg(LOG_NOTICE, "firmware update started"); }
 }
 
 /* ------------------------------------------------------------------ */
-/* MQTT 3.1.1, QoS 0                                                   */
+/* The speaker: an ESPHome media player                                */
 
-static int sock = -1;
-static time_t last_tx, last_rx;
-static unsigned char rx[16384];
-static size_t rxn;
-
-static int send_all(const void *p, size_t n)
-{
-	const char *c = p;
-	while (n) {
-		ssize_t w = send(sock, c, n, MSG_NOSIGNAL);
-		if (w < 0 && errno == EINTR) continue;
-		if (w <= 0) return -1;
-		c += w; n -= (size_t)w;
-	}
-	last_tx = mono();
-	return 0;
-}
-
-static void put16(buf_t *b, unsigned v) { char x[2] = { (char)(v >> 8), (char)v }; bput(b, x, 2); }
-static void putstr(buf_t *b, const char *s) { put16(b, (unsigned)strlen(s)); bput(b, s, strlen(s)); }
-
-static int send_packet(unsigned char type, const buf_t *body)
-{
-	unsigned char h[5];
-	size_t len = body->n, i = 0;
-	h[i++] = type;
-	do {
-		unsigned char d = len % 128;
-		len /= 128;
-		if (len) d |= 0x80;
-		h[i++] = d;
-	} while (len && i < 5);
-	if (send_all(h, i) < 0) return -1;
-	return body->n ? send_all(body->s, body->n) : 0;
-}
-
-static int publish(const char *topic, const char *payload, int retain)
-{
-	buf_t b = {0};
-	putstr(&b, topic);
-	bput(&b, payload, strlen(payload));
-	int r = send_packet(0x30 | (retain ? 1 : 0), &b);
-	free(b.s);
-	return r;
-}
-
-static void mqtt_close(void)
-{
-	if (sock >= 0) close(sock);
-	sock = -1;
-	rxn = 0;
-}
-
-static int mqtt_connect(void)
-{
-	struct addrinfo hints = { .ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM }, *ai, *a;
-	if (getaddrinfo(C.host, C.port, &hints, &ai) != 0) {
-		lg(LOG_WARNING, "E-mqtt: cannot find %s", C.host);
-		return -1;
-	}
-	for (a = ai; a; a = a->ai_next) {
-		sock = socket(a->ai_family, a->ai_socktype | SOCK_CLOEXEC, a->ai_protocol);
-		if (sock < 0) continue;
-		struct timeval tv = { 10, 0 };
-		setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
-		setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-		if (connect(sock, a->ai_addr, a->ai_addrlen) == 0) break;
-		close(sock);
-		sock = -1;
-	}
-	freeaddrinfo(ai);
-	if (sock < 0) { lg(LOG_WARNING, "E-mqtt: cannot connect to %s:%s", C.host, C.port); return -1; }
-	int one = 1;
-	setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
-
-	char will[96];
-	snprintf(will, sizeof will, "%s/availability", C.base);
-	unsigned char flags = 0x02 | 0x04 | 0x20;           /* clean, will, will retain */
-	if (C.user[0]) flags |= 0x80;
-	if (C.user[0] && C.pass[0]) flags |= 0x40;
-	buf_t b = {0};
-	putstr(&b, "MQTT");
-	bput(&b, "\x04", 1);
-	bput(&b, (char *)&flags, 1);
-	put16(&b, KEEPALIVE);
-	putstr(&b, C.id);
-	putstr(&b, will);
-	putstr(&b, "offline");
-	if (flags & 0x80) putstr(&b, C.user);
-	if (flags & 0x40) putstr(&b, C.pass);
-	int r = send_packet(0x10, &b);
-	free(b.s);
-	unsigned char ack[4] = {0};
-	if (r < 0 || recv(sock, ack, 4, MSG_WAITALL) != 4 || ack[0] != 0x20 || ack[3] != 0) {
-		lg(LOG_WARNING, "E-mqtt: the broker refused the connection%s",
-		   (r == 0 && (ack[3] == 4 || ack[3] == 5)) ? " (user or password)" : "");
-		mqtt_close();
-		return -1;
-	}
-
-	b = (buf_t){0};
-	put16(&b, 1);
-	char t[96];
-	snprintf(t, sizeof t, "%s/set/+", C.base); putstr(&b, t); bput(&b, "\0", 1);
-	snprintf(t, sizeof t, "%s/cmd/+", C.base); putstr(&b, t); bput(&b, "\0", 1);
-	putstr(&b, "homeassistant/status"); bput(&b, "\0", 1);
-	r = send_packet(0x82, &b);
-	free(b.s);
-	if (r < 0) { mqtt_close(); return -1; }
-
-	struct timeval tv = { 0, 0 };
-	setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-	last_rx = mono();
-	lg(LOG_NOTICE, "connected to MQTT %s:%s", C.host, C.port);
-	return 0;
-}
-
-/* ------------------------------------------------------------------ */
-/* Home Assistant                                                      */
-
-static void publish_discovery(void)
-{
-	buf_t b = {0};
-	const char *B = C.base;
-	bprintf(&b, "{\"dev\":{\"ids\":[\"%s\"],\"name\":\"%s\",\"mf\":\"BurbuMara\",\"mdl\":\"%s\","
-		"\"sw\":\"%s\",\"cns\":[[\"mac\",\"%s\"]]},", C.id, C.name, C.model, C.version, C.mac);
-	bprintf(&b, "\"o\":{\"name\":\"BurbuMara\",\"sw\":\"%s\",\"url\":\"https://github.com/"
-		BURBUMARA_REPO "\"},\"avty_t\":\"%s/availability\",\"cmps\":{", C.version, B);
-
-	for (size_t i = 0; i < NENTS; i++) {
-		const ent_t *e = &ENTS[i];
-		static const char *plat[] = { "switch", "select", "number", "text" };
-		char v[64];
-		if (e->optional && !kv_get(conf_state, e->key, v, sizeof v)) continue;
-		bprintf(&b, "%s\"%s\":{\"p\":\"%s\",\"name\":\"%s\",\"uniq_id\":\"%s_%s\",\"ic\":\"%s\","
-			"\"cmd_t\":\"%s/set/%s\"",
-			i ? "," : "", e->obj, plat[e->kind], nm(e->en, e->es), C.id, e->obj, e->icon, B, e->obj);
-		if (e->kind != TEXT)
-			bprintf(&b, ",\"stat_t\":\"%s/state\",\"val_tpl\":\"{{value_json.%s}}\"", B, e->obj);
-		if (e->kind == TEXT) {
-			bprintf(&b, ",\"mode\":\"password\",\"min\":%d,\"max\":%d", e->min, e->max);
-		} else if (e->kind == SELECT) {
-			bprintf(&b, ",\"options\":[");
-			for (int k = 0; k < 4 && e->values[k]; k++)
-				bprintf(&b, "%s\"%s\"", k ? "," : "", lab(e, k));
-			bput(&b, "]", 1);
-		} else if (e->kind == NUMBER) {
-			bprintf(&b, ",\"min\":%d,\"max\":%d,\"step\":1,\"mode\":\"slider\"", e->min, e->max);
-		}
-		if (strcmp(e->obj, "camera")) bprintf(&b, ",\"ent_cat\":\"config\"");
-		bput(&b, "}", 1);
-	}
-
-	bprintf(&b, ",\"restart\":{\"p\":\"button\",\"name\":\"%s\",\"uniq_id\":\"%s_restart\","
-		"\"dev_cla\":\"restart\",\"ent_cat\":\"config\",\"cmd_t\":\"%s/cmd/restart\"}",
-		nm("Restart", "Reiniciar"), C.id, B);
-	bprintf(&b, ",\"check_update\":{\"p\":\"button\",\"name\":\"%s\",\"uniq_id\":\"%s_check_update\","
-		"\"ic\":\"mdi:cloud-refresh\",\"ent_cat\":\"config\",\"cmd_t\":\"%s/cmd/check\"}",
-		nm("Check for updates", "Buscar actualizaciones"), C.id, B);
-
-	static const struct { const char *obj, *en, *es, *extra; } S[] = {
-		{ "wifi", "WiFi signal", "Señal WiFi",
-		  "\"unit_of_meas\":\"dBm\",\"dev_cla\":\"signal_strength\",\"stat_cla\":\"measurement\"" },
-		{ "ip", "IP address", "Dirección IP", "\"ic\":\"mdi:ip-network\"" },
-		{ "memory", "Free memory", "Memoria libre",
-		  "\"unit_of_meas\":\"MB\",\"dev_cla\":\"data_size\",\"stat_cla\":\"measurement\",\"ic\":\"mdi:memory\"" },
-		{ "last_boot", "Last boot", "Último arranque", "\"dev_cla\":\"timestamp\"" },
-		{ "fps_main", "Main stream frame rate", "Fotogramas de la principal",
-		  "\"unit_of_meas\":\"fps\",\"stat_cla\":\"measurement\",\"ic\":\"mdi:video\"" },
-		{ "fps_detect", "Detection stream frame rate", "Fotogramas de la detección",
-		  "\"unit_of_meas\":\"fps\",\"stat_cla\":\"measurement\",\"ic\":\"mdi:video-outline\"" },
-		{ "video_restarts", "Video restarts", "Reinicios del vídeo",
-		  "\"stat_cla\":\"total_increasing\",\"ic\":\"mdi:restart-alert\"" },
-		{ "mode", "Mode", "Modo", "\"ic\":\"mdi:weather-night\"" },
-		{ "sound_level", "Sound level", "Nivel de sonido",
-		  "\"unit_of_meas\":\"dBFS\",\"stat_cla\":\"measurement\",\"ic\":\"mdi:waveform\"" },
-	};
-	for (size_t i = 0; i < sizeof S / sizeof S[0]; i++)
-		bprintf(&b, ",\"%s\":{\"p\":\"sensor\",\"name\":\"%s\",\"uniq_id\":\"%s_%s\","
-			"\"stat_t\":\"%s/sensors\",\"val_tpl\":\"{{value_json.%s|default(None)}}\",%s%s}",
-			S[i].obj, nm(S[i].en, S[i].es), C.id, S[i].obj, B, S[i].obj, S[i].extra,
-			strcmp(S[i].obj, "mode") && strcmp(S[i].obj, "sound_level") ? ",\"ent_cat\":\"diagnostic\"" : "");
-
-	/* The speaker: play a sound or a voice message (a URL Home Assistant
-	 * serves, e.g. its text-to-speech), a chime, stop; and whether it is
-	 * playing right now (also for Frigate, to leave that audio alone). */
-	bprintf(&b, ",\"play\":{\"p\":\"text\",\"name\":\"%s\",\"uniq_id\":\"%s_play\","
-		"\"ic\":\"mdi:play-box-outline\",\"cmd_t\":\"%s/cmd/play\",\"min\":0,\"max\":%d}",
-		nm("Play (URL)", "Reproducir (URL)"), C.id, B, PLAY_URL_MAX);
-	bprintf(&b, ",\"chime\":{\"p\":\"button\",\"name\":\"%s\",\"uniq_id\":\"%s_chime\","
-		"\"ic\":\"mdi:bell-ring\",\"cmd_t\":\"%s/cmd/chime\"}", nm("Chime", "Timbre"), C.id, B);
-	bprintf(&b, ",\"stop_sound\":{\"p\":\"button\",\"name\":\"%s\",\"uniq_id\":\"%s_stop_sound\","
-		"\"ic\":\"mdi:stop\",\"cmd_t\":\"%s/cmd/stop\"}", nm("Stop sound", "Parar sonido"), C.id, B);
-	bprintf(&b, ",\"talk\":{\"p\":\"binary_sensor\",\"name\":\"%s\",\"uniq_id\":\"%s_talk\","
-		"\"ic\":\"mdi:account-voice\",\"stat_t\":\"%s/talk\"}", nm("Speaking", "Hablando"), C.id, B);
-	bprintf(&b, ",\"sd_card\":{\"p\":\"binary_sensor\",\"name\":\"%s\",\"uniq_id\":\"%s_sd_card\","
-		"\"ic\":\"mdi:micro-sd\",\"stat_t\":\"%s/sensors\",\"val_tpl\":\"{{value_json.sd_card}}\","
-		"\"ent_cat\":\"diagnostic\"}", nm("microSD card", "Tarjeta microSD"), C.id, B);
-
-	bprintf(&b, ",\"firmware\":{\"p\":\"update\",\"name\":\"Firmware\",\"uniq_id\":\"%s_firmware\","
-		"\"dev_cla\":\"firmware\",\"stat_t\":\"%s/update\",\"cmd_t\":\"%s/cmd/update\","
-		"\"pl_inst\":\"install\",\"ent_cat\":\"config\"}}}", C.id, B, B);
-
-	char topic[96];
-	snprintf(topic, sizeof topic, "homeassistant/device/%s/config", C.id);
-	publish(topic, b.s, 1);
-	free(b.s);
-}
-
-static buf_t last_state, last_sensors;
-
-static void publish_part(const char *sub, void (*make)(buf_t *), buf_t *last, int force)
-{
-	buf_t b = {0};
-	make(&b);
-	if (force || !last->s || strcmp(last->s, b.s)) {
-		char topic[96];
-		snprintf(topic, sizeof topic, "%s/%s", C.base, sub);
-		if (publish(topic, b.s, 1) == 0) { bclear(last); bput(last, b.s, b.n); }
-	}
-	free(b.s);
-}
-
-static void publish_update(void)
-{
-	buf_t b = {0};
-	char topic[96];
-	update_json(&b);
-	snprintf(topic, sizeof topic, "%s/update", C.base);
-	publish(topic, b.s, 1);
-	free(b.s);
-}
-
-static void publish_talk(int force);
-
-static void publish_all(void)
-{
-	char topic[96];
-	snprintf(topic, sizeof topic, "%s/availability", C.base);
-	publish_discovery();
-	publish(topic, "online", 1);
-	publish_part("state", state_json, &last_state, 1);
-	publish_part("sensors", sensors_json, &last_sensors, 1);
-	publish_update();
-	publish_talk(1);
-}
+enum { MP_IDLE = 1, MP_PLAYING = 2, MP_ANNOUNCING = 4, MP_OFF = 5 };
+static int mp_state = MP_IDLE;       /* while nothing plays */
+static time_t mp_since, mp_heard;    /* when it started; last time it was audible */
 
 /* One line to prudynt's player. Non-blocking: no prudynt (standby, a
  * restart) means no reader, and the agent must not wait for one. */
@@ -1128,7 +983,7 @@ static int to_player(const char *fifo, const char *line)
 
 /* What Home Assistant may ask the speaker to play: an http(s) URL, one word
  * (the player reads "PLAY url=..." up to the next space or line end, so a
- * space or a control character would let a payload add its own commands). */
+ * space or a control character would let a URL add its own commands). */
 static int play_url_ok(const char *u)
 {
 	if (strncmp(u, "http://", 7) && strncmp(u, "https://", 8)) return 0;
@@ -1137,177 +992,519 @@ static int play_url_ok(const char *u)
 	return strlen(u) <= PLAY_URL_MAX;
 }
 
-static void on_play(const char *what, const char *payload)
+static int speaker_play(const char *what, int announce)
 {
 	char line[PLAY_URL_MAX + 32];
 	if (access(RUN_DIR "/standby", F_OK) == 0) {
-		lg(LOG_INFO, "speaker: %s ignored, the camera is off", what);
-		return;
+		lg(LOG_INFO, "speaker: ignored, the camera is off");
+		return -1;
 	}
-	if (!strcmp(what, "play")) {
-		if (!play_url_ok(payload)) { lg(LOG_WARNING, "speaker: not an http(s) URL, ignored"); return; }
-		snprintf(line, sizeof line, "PLAY url=%s\n", payload);
-		to_player(PLAY_FIFO, line);
-		lg(LOG_NOTICE, "speaker: playing a sound from Home Assistant");
-	} else if (!strcmp(what, "chime") && !strcmp(payload, "PRESS")) {
-		to_player(PLAY_FIFO, "PLAY path=" CHIME_FILE "\n");
-	} else if (!strcmp(what, "stop") && !strcmp(payload, "PRESS")) {
-		to_player(PLAY_CTRL, "STOP\n");
-	}
-}
-
-/* Speaking: prudynt says when its speaker played something audible in the
- * last moment. Published on change, retained (Frigate reads it too). */
-static void publish_talk(int force)
-{
-	static int last = -1;
-	char m[4096];
-	int on = 0;
-	if (access(RUN_DIR "/standby", F_OK) != 0 && prudynt_metrics(m, sizeof m) > 0) {
-		const char *p = strstr(m, "burbumara_speaker_active ");
-		on = p && atoi(p + 25) == 1;
-	}
-	if (force || on != last) {
-		char t[96];
-		snprintf(t, sizeof t, "%s/talk", C.base);
-		if (publish(t, on ? "ON" : "OFF", 1) == 0) last = on;
-	}
-}
-
-/* A command from Home Assistant: entity + payload -> burbumara-conf set. */
-static void on_set(const char *obj, const char *payload)
-{
-	const ent_t *e = NULL;
-	for (size_t i = 0; i < NENTS; i++)
-		if (!strcmp(ENTS[i].obj, obj)) e = &ENTS[i];
-	if (!e) return;
-
-	if (e->kind == TEXT) {
-		size_t l = strlen(payload);
-		if ((int)l < e->min || (int)l > e->max) {
-			lg(LOG_WARNING, "E-ajuste: %s refused (length)", e->key);
-			return;
-		}
-		char key[16];
-		scopy(key, sizeof key, e->key);
-		char *argv[] = { CONF_TOOL, "set", key, "-", NULL };
-		/* The value goes by stdin and is never logged. */
-		if (run_in(argv, payload, NULL, 0) != 0) lg(LOG_WARNING, "E-ajuste: %s was not applied", key);
-		return;
-	}
-
-	char val[16];
-	if (e->kind == SWITCH) {
-		int on;
-		if (!strcmp(payload, "ON")) on = 1;
-		else if (!strcmp(payload, "OFF")) on = 0;
-		else return;
-		if (e->invert) on = !on;
-		strcpy(val, on ? "on" : "off");
-	} else if (e->kind == SELECT) {
-		int k, found = -1;
-		for (k = 0; k < 4 && e->values[k]; k++)
-			if (!strcmp(payload, lab(e, k))) found = k;
-		if (found < 0) return;
-		scopy(val, sizeof val, e->values[found]);
+	if (!strcmp(what, "chime")) {
+		snprintf(line, sizeof line, "PLAY path=%s\n", CHIME_FILE);
 	} else {
-		char *end;
-		long n = strtol(payload, &end, 10);
-		if (end == payload || (*end && *end != '.') || n < e->min || n > e->max) return;
-		snprintf(val, sizeof val, "%ld", n);
+		if (!play_url_ok(what)) { lg(LOG_WARNING, "speaker: not an http(s) URL, ignored"); return -1; }
+		snprintf(line, sizeof line, "PLAY url=%s\n", what);
 	}
+	if (to_player(PLAY_FIFO, line)) return -1;
+	mp_state = announce ? MP_ANNOUNCING : MP_PLAYING;
+	mp_since = mono();
+	mp_heard = 0;
+	lg(LOG_INFO, "speaker: %s", announce ? "announcement" : "playing");
+	return 0;
+}
 
-	char key[16];
-	scopy(key, sizeof key, e->key);
-	char *argv[] = { CONF_TOOL, "set", key, val, NULL };
-	if (run(argv, NULL, 0) != 0) lg(LOG_WARNING, "E-ajuste: %s=%s was not applied", key, val);
-	refresh_conf_state();
-	publish_part("state", state_json, &last_state, 1);
-	publish_part("sensors", sensors_json, &last_sensors, 0);
-	/* Another update channel: what Home Assistant offers changes now. */
-	if (!strcmp(e->key, "TEST_VERSIONS")) {
-		latest[0] = 0;
-		check_latest();
-		publish_update();
+static void speaker_stop(void)
+{
+	to_player(PLAY_CTRL, "STOP\n");
+	mp_state = MP_IDLE;
+}
+
+/* Back to idle once it has been quiet for 2 s after being heard, or when
+ * nothing was ever heard (a URL that did not download) after 20 s. */
+static void speaker_watch(void)
+{
+	time_t now = mono();
+	if (FA.speaking) mp_heard = now;
+	if (mp_state != MP_PLAYING && mp_state != MP_ANNOUNCING) return;
+	if ((mp_heard && now - mp_heard >= 2) || (!mp_heard && now - mp_since >= 20)) mp_state = MP_IDLE;
+}
+
+/* ------------------------------------------------------------------ */
+/* Entities, the ESPHome way                                           */
+
+enum ek { K_SWITCH, K_SELECT, K_NUMBER, K_TEXT, K_BUTTON, K_SENSOR, K_TEXT_SENSOR, K_BINARY, K_UPDATE, K_MEDIA };
+enum { CAT_NONE = 0, CAT_CONFIG = 1, CAT_DIAG = 2 };
+enum { SC_NONE = 0, SC_MEASUREMENT = 1, SC_TOTAL_INCREASING = 2 };
+
+typedef struct {
+	const char *obj, *en, *es, *icon, *unit, *dclass;
+	enum ek k;
+	int cat, sclass, acc;
+	const ent_t *set;               /* a setting: switch, select, number, text */
+	uint32_t key;
+} xent_t;
+
+static const xent_t EXTRA[] = {
+	{ "restart", "Restart", "Reiniciar", NULL, NULL, "restart", K_BUTTON, CAT_CONFIG, 0, 0, NULL, 0 },
+	{ "check_update", "Check for updates", "Buscar actualizaciones", "mdi:cloud-refresh", NULL, NULL,
+	  K_BUTTON, CAT_CONFIG, 0, 0, NULL, 0 },
+	{ "chime", "Chime", "Timbre", "mdi:bell-ring", NULL, NULL, K_BUTTON, CAT_NONE, 0, 0, NULL, 0 },
+	{ "media_speaker", "Speaker", "Altavoz", "mdi:speaker", NULL, NULL, K_MEDIA, CAT_NONE, 0, 0, NULL, 0 },
+	{ "wifi", "WiFi signal", "Señal WiFi", NULL, "dBm", "signal_strength", K_SENSOR, CAT_DIAG, SC_MEASUREMENT, 0, NULL, 0 },
+	{ "memory", "Free memory", "Memoria libre", "mdi:memory", "MB", "data_size", K_SENSOR, CAT_DIAG, SC_MEASUREMENT, 1, NULL, 0 },
+	{ "fps_main", "Main stream frame rate", "Fotogramas de la principal", "mdi:video", "fps", NULL,
+	  K_SENSOR, CAT_DIAG, SC_MEASUREMENT, 0, NULL, 0 },
+	{ "fps_detect", "Detection stream frame rate", "Fotogramas de la detección", "mdi:video-outline", "fps", NULL,
+	  K_SENSOR, CAT_DIAG, SC_MEASUREMENT, 0, NULL, 0 },
+	{ "video_restarts", "Video restarts", "Reinicios del vídeo", "mdi:restart-alert", NULL, NULL,
+	  K_SENSOR, CAT_DIAG, SC_TOTAL_INCREASING, 0, NULL, 0 },
+	{ "sound_level", "Sound level", "Nivel de sonido", "mdi:waveform", "dBFS", NULL, K_SENSOR, CAT_NONE, SC_MEASUREMENT, 0, NULL, 0 },
+	{ "ip", "IP address", "Dirección IP", "mdi:ip-network", NULL, NULL, K_TEXT_SENSOR, CAT_DIAG, 0, 0, NULL, 0 },
+	{ "last_boot", "Last boot", "Último arranque", NULL, NULL, "timestamp", K_TEXT_SENSOR, CAT_DIAG, 0, 0, NULL, 0 },
+	{ "mode", "Mode", "Modo", "mdi:weather-night", NULL, NULL, K_TEXT_SENSOR, CAT_NONE, 0, 0, NULL, 0 },
+	{ "talk", "Speaking", "Hablando", "mdi:account-voice", NULL, NULL, K_BINARY, CAT_NONE, 0, 0, NULL, 0 },
+	{ "sd_card", "microSD card", "Tarjeta microSD", "mdi:micro-sd", NULL, NULL, K_BINARY, CAT_DIAG, 0, 0, NULL, 0 },
+	{ "firmware", "Firmware", "Firmware", NULL, NULL, "firmware", K_UPDATE, CAT_CONFIG, 0, 0, NULL, 0 },
+};
+
+#define MAX_XENTS (sizeof ENTS / sizeof ENTS[0] + sizeof EXTRA / sizeof EXTRA[0])
+static xent_t X[MAX_XENTS];
+static size_t NX;
+static pb_t last_state[MAX_XENTS];  /* what Home Assistant was last sent */
+
+/* ESPHome's entity key: FNV-1 of the object id. */
+static uint32_t fnv1(const char *s)
+{
+	uint32_t h = 2166136261u;
+	for (; *s; s++) { h *= 16777619u; h ^= (uint8_t)*s; }
+	return h;
+}
+
+static const char *xname(const xent_t *x) { return nm(x->en, x->es); }
+
+/* The settings this camera has (and that are not the media player's own:
+ * the speaker switch is its mute, the speaker volume its volume), then the
+ * rest. */
+static void build_entities(void)
+{
+	static const enum ek SET_K[] = { K_SWITCH, K_SELECT, K_NUMBER, K_TEXT };
+	char v[64];
+	NX = 0;
+	for (size_t i = 0; i < NENTS; i++) {
+		const ent_t *e = &ENTS[i];
+		if (!strcmp(e->obj, "speaker") || !strcmp(e->obj, "spk_vol")) continue;
+		if (e->optional && !kv_get(conf_state, e->key, v, sizeof v)) continue;
+		X[NX++] = (xent_t){ .obj = e->obj, .en = e->en, .es = e->es, .icon = e->icon, .k = SET_K[e->kind],
+			.cat = strcmp(e->obj, "camera") ? CAT_CONFIG : CAT_NONE, .set = e };
+	}
+	for (size_t i = 0; i < sizeof EXTRA / sizeof EXTRA[0]; i++) X[NX++] = EXTRA[i];
+	for (size_t i = 0; i < NX; i++) {
+		X[i].key = fnv1(X[i].obj);
+		for (size_t j = 0; j < i; j++)
+			if (X[j].key == X[i].key) lg(LOG_ERR, "E-agente: entities %s and %s share a key", X[j].obj, X[i].obj);
 	}
 }
 
-static void on_publish(const unsigned char *p, size_t len)
+static const xent_t *by_key(uint32_t key)
 {
-	if (len < 2) return;
-	size_t tl = ((size_t)p[0] << 8) | p[1];
-	if (tl + 2 > len || tl >= 128) return;
-	char topic[128], payload[PLAY_URL_MAX + 1];
-	memcpy(topic, p + 2, tl);
-	topic[tl] = 0;
-	size_t pl = len - 2 - tl;
-	if (pl >= sizeof payload) return;
-	memcpy(payload, p + 2 + tl, pl);
-	payload[pl] = 0;
+	for (size_t i = 0; i < NX; i++)
+		if (X[i].key == key) return &X[i];
+	return NULL;
+}
 
-	size_t bl = strlen(C.base);
-	if (!strcmp(topic, "homeassistant/status")) {
-		if (!strcmp(payload, "online")) publish_all();
-	} else if (updating && !strncmp(topic, C.base, bl) &&
-		(!strncmp(topic + bl, "/set/", 5) || !strcmp(topic + bl, "/cmd/restart"))) {
-		/* A restart, or a setting that restarts the video, in the middle of
-		 * writing the flash could leave the camera without firmware. */
-		lg(LOG_WARNING, "%s ignored: a firmware update is running", topic + bl + 1);
-	} else if (!strncmp(topic, C.base, bl) && !strncmp(topic + bl, "/set/", 5)) {
-		on_set(topic + bl + 5, payload);
-	} else if (!strncmp(topic, C.base, bl) && !strcmp(topic + bl, "/cmd/restart")) {
-		if (!strcmp(payload, "PRESS")) {
+/* The ListEntities message of one entity. */
+static unsigned list_msg(const xent_t *x, pb_t *m)
+{
+	static const unsigned T[] = { ES_LIST_SWITCH, ES_LIST_SELECT, ES_LIST_NUMBER, ES_LIST_TEXT, ES_LIST_BUTTON,
+		ES_LIST_SENSOR, ES_LIST_TEXT_SENSOR, ES_LIST_BINARY_SENSOR, ES_LIST_UPDATE, ES_LIST_MEDIA_PLAYER };
+	pb_str(m, 1, x->obj);
+	pb_fixed32_force(m, 2, x->key);
+	pb_str_force(m, 3, xname(x));
+	switch (x->k) {
+	case K_SWITCH:
+		pb_str(m, 5, x->icon); pb_uint(m, 8, (uint64_t)x->cat);
+		break;
+	case K_SELECT:
+		pb_str(m, 5, x->icon);
+		for (int k = 0; k < 4 && x->set->values[k]; k++) pb_str_force(m, 6, lab(x->set, k));
+		pb_uint(m, 8, (uint64_t)x->cat);
+		break;
+	case K_NUMBER:
+		pb_str(m, 5, x->icon);
+		pb_float(m, 6, (float)x->set->min); pb_float(m, 7, (float)x->set->max); pb_float(m, 8, 1.0f);
+		pb_uint(m, 10, (uint64_t)x->cat);
+		pb_uint(m, 12, 2);                               /* NUMBER_MODE_SLIDER */
+		break;
+	case K_TEXT:
+		pb_str(m, 5, x->icon); pb_uint(m, 7, (uint64_t)x->cat);
+		pb_uint(m, 8, (uint64_t)x->set->min); pb_uint(m, 9, (uint64_t)x->set->max);
+		pb_uint(m, 11, 1);                               /* TEXT_MODE_PASSWORD */
+		break;
+	case K_BUTTON:
+		pb_str(m, 5, x->icon); pb_uint(m, 7, (uint64_t)x->cat); pb_str(m, 8, x->dclass);
+		break;
+	case K_SENSOR:
+		pb_str(m, 5, x->icon); pb_str(m, 6, x->unit); pb_int(m, 7, x->acc); pb_str(m, 9, x->dclass);
+		pb_uint(m, 10, (uint64_t)x->sclass); pb_uint(m, 13, (uint64_t)x->cat);
+		break;
+	case K_TEXT_SENSOR:
+		pb_str(m, 5, x->icon); pb_uint(m, 7, (uint64_t)x->cat); pb_str(m, 8, x->dclass);
+		break;
+	case K_BINARY:
+		pb_str(m, 5, x->dclass); pb_str(m, 8, x->icon); pb_uint(m, 9, (uint64_t)x->cat);
+		break;
+	case K_UPDATE:
+		pb_str(m, 5, x->icon); pb_uint(m, 7, (uint64_t)x->cat); pb_str(m, 8, x->dclass);
+		break;
+	case K_MEDIA: {
+		/* What Home Assistant converts its audio to for this speaker:
+		 * MP3, 16 kHz mono, prudynt's output rate. */
+		for (unsigned purpose = 0; purpose < 2; purpose++) {
+			pb_t f = {0};
+			pb_str(&f, 1, "mp3"); pb_uint(&f, 2, 16000); pb_uint(&f, 3, 1); pb_uint(&f, 4, purpose);
+			pb_msg(m, 9, &f);
+			pb_free(&f);
+		}
+		/* VOLUME_SET | VOLUME_MUTE | PLAY_MEDIA | VOLUME_STEP | STOP |
+		 * BROWSE_MEDIA | MEDIA_ANNOUNCE (Home Assistant's media player bits) */
+		pb_uint(m, 11, 4 | 8 | 512 | 1024 | 4096 | 131072 | 1048576);
+		pb_str(m, 5, x->icon);
+		break;
+	}
+	}
+	return T[x->k];
+}
+
+static int conf_on(const char *key)
+{
+	char v[16];
+	return kv_get(conf_state, key, v, sizeof v) && (!strcmp(v, "on") || !strcmp(v, "1"));
+}
+
+static double spk_volume(void)
+{
+	char v[16];
+	double n = kv_get(conf_state, "SPK_VOL", v, sizeof v) ? atof(v) : 60;
+	double f = (n + 30) / 150;      /* SPK_VOL -30..120 -> 0..1 */
+	return f < 0 ? 0 : f > 1 ? 1 : f;
+}
+
+/* The state message of one entity, or 0 for one with no state. */
+static unsigned state_msg(const xent_t *x, pb_t *m)
+{
+	char v[64];
+	pb_fixed32_force(m, 1, x->key);
+	if (x->set) {
+		const ent_t *e = x->set;
+		int have = kv_get(conf_state, e->key, v, sizeof v);
+		switch (x->k) {
+		case K_SWITCH: {
+			int on = have && (!strcmp(v, "on") || !strcmp(v, "1"));
+			pb_bool(m, 2, e->invert ? !on : on);
+			pb_bool(m, 4, !have);
+			return ES_SWITCH_STATE;
+		}
+		case K_SELECT: {
+			const char *l = NULL;
+			for (int k = 0; have && k < 4 && e->values[k]; k++)
+				if (!strcmp(v, e->values[k])) l = lab(e, k);
+			if (l) pb_str(m, 2, l); else pb_bool(m, 3, 1);
+			return ES_SELECT_STATE;
+		}
+		case K_NUMBER:
+			if (have) pb_float(m, 2, (float)atoi(v)); else pb_bool(m, 3, 1);
+			return ES_NUMBER_STATE;
+		case K_TEXT:                            /* a password: never sent back */
+			return ES_TEXT_STATE;
+		default:
+			return 0;
+		}
+	}
+	const char *o = x->obj;
+#define SENSOR(have, val) do { if (have) pb_float(m, 2, (float)(val)); else pb_bool(m, 3, 1); return ES_SENSOR_STATE; } while (0)
+#define TEXTS(have, val) do { if (have) pb_str(m, 2, val); else pb_bool(m, 3, 1); return ES_TEXT_SENSOR_STATE; } while (0)
+	if (!strcmp(o, "wifi")) SENSOR(SL.has_wifi, SL.wifi);
+	if (!strcmp(o, "memory")) SENSOR(SL.has_memory, round(SL.memory * 10) / 10);
+	if (!strcmp(o, "fps_main")) SENSOR(FA.has_video, FA.fps0);
+	if (!strcmp(o, "fps_detect")) SENSOR(FA.has_video, FA.fps1);
+	if (!strcmp(o, "video_restarts")) SENSOR(1, SL.restarts);
+	if (!strcmp(o, "sound_level")) SENSOR(FA.has_sound, FA.sound);
+	if (!strcmp(o, "ip")) TEXTS(SL.ip[0], SL.ip);
+	if (!strcmp(o, "last_boot")) TEXTS(SL.boot[0], SL.boot);
+	if (!strcmp(o, "mode")) TEXTS(1, FA.mode);
+#undef SENSOR
+#undef TEXTS
+	if (!strcmp(o, "talk")) { pb_bool(m, 2, FA.speaking); return ES_BINARY_SENSOR_STATE; }
+	if (!strcmp(o, "sd_card")) { pb_bool(m, 2, SL.sd); return ES_BINARY_SENSOR_STATE; }
+	if (x->k == K_UPDATE) {
+		char sum[256];
+		ota_summary(sum, sizeof sum);
+		pb_bool(m, 3, update_pid != 0);
+		pb_str(m, 6, C.version);
+		pb_str(m, 7, latest[0] ? latest : C.version);
+		pb_str(m, 8, "BurbuMara");
+		pb_str(m, 9, sum);
+		snprintf(v, sizeof v, "%s", latest[0] ? latest : C.version);
+		char url[160];
+		snprintf(url, sizeof url, "https://github.com/" BURBUMARA_REPO "/releases/tag/v%s", v);
+		pb_str(m, 10, url);
+		return ES_UPDATE_STATE;
+	}
+	if (x->k == K_MEDIA) {
+		pb_uint(m, 2, (uint64_t)(FA.standby ? MP_OFF : mp_state));
+		pb_float(m, 3, (float)spk_volume());
+		pb_bool(m, 4, !conf_on("SPEAKER"));
+		return ES_MEDIA_PLAYER_STATE;
+	}
+	return 0;
+}
+
+/* Send Home Assistant what changed since last time. */
+static void push_states(void)
+{
+	if (!es_subscribed()) return;
+	for (size_t i = 0; i < NX; i++) {
+		pb_t m = {0};
+		unsigned t = state_msg(&X[i], &m);
+		if (t && (m.n != last_state[i].n || memcmp(m.p, last_state[i].p, m.n))) {
+			es_broadcast(t, &m);
+			pb_clear(&last_state[i]);
+			pb_raw(&last_state[i], m.p, m.n);
+		}
+		pb_free(&m);
+	}
+}
+
+/* ------------------------------------------------------------------ */
+/* Commands from Home Assistant                                        */
+
+static void on_set_done(int code, const char *out, const char *key)
+{
+	(void)out;
+	if (code != 0) lg(LOG_WARNING, "E-ajuste: %s was not applied", key);
+	refresh_conf_state();
+	read_fast();
+	push_states();
+	/* Another update channel: what Home Assistant offers changes now. */
+	if (!strcmp(key, "TEST_VERSIONS")) { latest[0] = 0; check_latest(); }
+}
+
+static void conf_set(const char *key, const char *val, int secret)
+{
+	if (secret) job_add(on_set_done, val, CONF_TOOL, "set", key, "-", (char *)NULL);
+	else job_add(on_set_done, NULL, CONF_TOOL, "set", key, val, (char *)NULL);
+	job_next();
+}
+
+static void check_now(void)
+{
+	/* At most once a minute: GitHub allows 60 unauthenticated asks an hour. */
+	static time_t last;
+	time_t now = mono();
+	if (last && now - last < 60) return;
+	last = now;
+	lg(LOG_NOTICE, "update check asked from Home Assistant");
+	check_latest();
+}
+
+static void on_media(const uint8_t *d, size_t n)
+{
+	pb_in_t in;
+	pb_field_t f;
+	int has_cmd = 0, cmd = 0, has_vol = 0, has_url = 0, announce = 0;
+	float vol = 0;
+	char url[PLAY_URL_MAX + 2] = "";
+	pb_in(&in, d, n);
+	while (pb_next(&in, &f)) {
+		switch (f.field) {
+		case 2: has_cmd = (int)f.v; break;
+		case 3: cmd = (int)f.v; break;
+		case 4: has_vol = (int)f.v; break;
+		case 5: vol = pb_as_float(&f); break;
+		case 6: has_url = (int)f.v; break;
+		case 7: pb_as_str(&f, url, sizeof url); break;
+		case 9: announce = (int)f.v; break;
+		}
+	}
+	char v[16];
+	if (has_vol || (has_cmd && (cmd == 6 || cmd == 7))) {
+		double x = has_vol ? vol : spk_volume() + (cmd == 6 ? 0.1 : -0.1);
+		x = x < 0 ? 0 : x > 1 ? 1 : x;
+		snprintf(v, sizeof v, "%d", (int)lround(-30 + 150 * x));
+		conf_set("SPK_VOL", v, 0);
+	}
+	if (has_url && url[0]) speaker_play(url, announce);
+	if (has_cmd) {
+		switch (cmd) {
+		case 2: speaker_stop(); break;                  /* STOP */
+		case 3: conf_set("SPEAKER", "off", 0); break;   /* MUTE */
+		case 4: conf_set("SPEAKER", "on", 0); break;    /* UNMUTE */
+		}
+	}
+	push_states();
+}
+
+static void on_command(es_conn_t *c, unsigned type, const uint8_t *d, size_t n)
+{
+	(void)c;
+	pb_in_t in;
+	pb_field_t f;
+	uint32_t key = 0;
+	int b = 0, have_val = 0;
+	float num = 0;
+	char s[96] = "";
+	pb_in(&in, d, n);
+	while (pb_next(&in, &f)) {
+		if (f.field == 1) key = (uint32_t)f.v;
+		if (f.field == 2) {
+			have_val = 1;
+			if (f.wire == PB_LEN) pb_as_str(&f, s, sizeof s);
+			else if (f.wire == PB_I32) num = pb_as_float(&f);
+			else b = (int)f.v;
+		}
+	}
+	const xent_t *x = by_key(key);
+	if (in.bad || !x) return;
+
+	/* A restart, or a setting that restarts the video, in the middle of
+	 * writing the flash could leave the camera without firmware. */
+	if (update_pid && (x->set || !strcmp(x->obj, "restart"))) {
+		lg(LOG_WARNING, "%s ignored: a firmware update is running", x->obj);
+		noise_wipe(s, sizeof s);
+		return;
+	}
+
+	if (type == ES_SWITCH_CMD && x->k == K_SWITCH) {
+		int on = b;
+		if (x->set->invert) on = !on;
+		conf_set(x->set->key, on ? "on" : "off", 0);
+	} else if (type == ES_SELECT_CMD && x->k == K_SELECT) {
+		for (int k = 0; k < 4 && x->set->values[k]; k++)
+			if (!strcmp(s, lab(x->set, k))) conf_set(x->set->key, x->set->values[k], 0);
+	} else if (type == ES_NUMBER_CMD && x->k == K_NUMBER && have_val && isfinite(num)) {
+		long v = lroundf(num);
+		char t[16];
+		if (v >= x->set->min && v <= x->set->max) {
+			snprintf(t, sizeof t, "%ld", v);
+			conf_set(x->set->key, t, 0);
+		}
+	} else if (type == ES_TEXT_CMD && x->k == K_TEXT) {
+		size_t l = strlen(s);
+		/* The value goes by stdin and is never logged. */
+		if ((int)l >= x->set->min && (int)l <= x->set->max) conf_set(x->set->key, s, 1);
+		else lg(LOG_WARNING, "E-ajuste: %s refused (length)", x->set->key);
+	} else if (type == ES_BUTTON_CMD && x->k == K_BUTTON) {
+		if (!strcmp(x->obj, "restart")) {
 			lg(LOG_NOTICE, "restart asked from Home Assistant");
-			char t[96];
-			snprintf(t, sizeof t, "%s/availability", C.base);
-			publish(t, "offline", 1);
+			mdns_stop();
+			es_stop();
 			sync();
 			char *argv[] = { REBOOT_CMD, NULL };
 			run(argv, NULL, 0);
+		} else if (!strcmp(x->obj, "check_update")) {
+			check_now();
+		} else if (!strcmp(x->obj, "chime")) {
+			speaker_play("chime", 0);
 		}
-	} else if (!strncmp(topic, C.base, bl) && !strcmp(topic + bl, "/cmd/update")) {
-		if (!strcmp(payload, "install")) { start_update(); publish_update(); }
-	} else if (!strncmp(topic, C.base, bl) && !strcmp(topic + bl, "/cmd/check")) {
-		/* At most once a minute: GitHub allows 60 unauthenticated asks an hour. */
-		static time_t last_check;
-		time_t now = mono();
-		if (!strcmp(payload, "PRESS") && (!last_check || now - last_check >= 60)) {
-			last_check = now;
-			lg(LOG_NOTICE, "update check asked from Home Assistant");
-			check_latest();
-			publish_update();
-		}
-	} else if (!strncmp(topic, C.base, bl) && (!strcmp(topic + bl, "/cmd/play") ||
-		!strcmp(topic + bl, "/cmd/chime") || !strcmp(topic + bl, "/cmd/stop"))) {
-		on_play(topic + bl + 5, payload);
+	} else if (type == ES_UPDATE_CMD && x->k == K_UPDATE) {
+		if (b == 1) start_update();
+		else if (b == 2) check_now();
+	} else if (type == ES_MEDIA_PLAYER_CMD && x->k == K_MEDIA) {
+		on_media(d, n);
+	}
+	noise_wipe(s, sizeof s);
+	push_states();
+}
+
+/* ------------------------------------------------------------------ */
+/* The ESPHome server's side of things                                 */
+
+static void set_txt(void)
+{
+	char t[MDNS_MAX_TXT][128];
+	const char *p[MDNS_MAX_TXT];
+	int n = 0;
+	snprintf(t[n++], sizeof t[0], "friendly_name=%s", C.friendly);
+	snprintf(t[n++], sizeof t[0], "version=%s", ESPHOME_VERSION);
+	snprintf(t[n++], sizeof t[0], "mac=%s", C.hex);
+	snprintf(t[n++], sizeof t[0], "platform=BurbuMara");
+	snprintf(t[n++], sizeof t[0], "board=%.100s", C.model);
+	snprintf(t[n++], sizeof t[0], "network=wifi");
+	snprintf(t[n++], sizeof t[0], "%s=Noise_NNpsk0_25519_ChaChaPoly_SHA256",
+		 C.has_key ? "api_encryption" : "api_encryption_supported");
+	if (!C.has_key) snprintf(t[n++], sizeof t[0], "api_provisioning=zero-psk");
+	snprintf(t[n++], sizeof t[0], "project_name=BurbuMara.camera");
+	snprintf(t[n++], sizeof t[0], "project_version=%s", C.version);
+	for (int i = 0; i < n; i++) p[i] = t[i];
+	mdns_set_txt(p, n);
+}
+
+static void h_device_info(pb_t *m)
+{
+	char model[96];
+	/* Home Assistant splits project_name at the dot: maker, model. */
+	scopy(model, sizeof model, C.model);
+	for (char *q = model; *q; q++)
+		if (*q == '.') *q = ' ';
+	char project[128];
+	snprintf(project, sizeof project, "BurbuMara.%s", model);
+	pb_str_force(m, 2, C.name);
+	pb_str_force(m, 3, C.mac);
+	pb_str_force(m, 4, ESPHOME_VERSION);
+	pb_str_force(m, 5, __DATE__ ", " __TIME__);
+	pb_str_force(m, 6, model);
+	pb_str_force(m, 8, project);
+	pb_str_force(m, 9, C.version);
+	pb_str_force(m, 12, "BurbuMara");
+	pb_str_force(m, 13, C.friendly);
+}
+
+static void h_list(es_conn_t *c)
+{
+	for (size_t i = 0; i < NX; i++) {
+		pb_t m = {0};
+		unsigned t = list_msg(&X[i], &m);
+		es_send(c, t, &m);
+		pb_free(&m);
 	}
 }
 
-/* Read what the broker sent; handle every complete packet. */
-static int mqtt_read(void)
+static void h_states(es_conn_t *c)
 {
-	ssize_t r = recv(sock, rx + rxn, sizeof rx - rxn, MSG_DONTWAIT);
-	if (r == 0) return -1;
-	if (r < 0) return (errno == EAGAIN || errno == EINTR) ? 0 : -1;
-	rxn += (size_t)r;
-	last_rx = mono();
-	for (;;) {
-		size_t len = 0, i = 1, mul = 1;
-		if (rxn < 2) break;
-		do {
-			if (i >= rxn) return 0;
-			len += (rx[i] & 127) * mul;
-			mul *= 128;
-		} while ((rx[i++] & 128) && i < 5);
-		if (len > sizeof rx - 5) return -1;    /* larger than we ever take */
-		if (i + len > rxn) break;
-		if ((rx[0] & 0xF0) == 0x30) on_publish(rx + i, len);
-		memmove(rx, rx + i + len, rxn - i - len);
-		rxn -= i + len;
+	for (size_t i = 0; i < NX; i++) {
+		pb_t m = {0};
+		unsigned t = state_msg(&X[i], &m);
+		if (t) {
+			es_send(c, t, &m);
+			pb_clear(&last_state[i]);
+			pb_raw(&last_state[i], m.p, m.n);
+		}
+		pb_free(&m);
 	}
-	if (rxn == sizeof rx) return -1;
+}
+
+static int h_save_key(const uint8_t key[NOISE_KEY])
+{
+	char b64[48] = "";
+	if (key) es_base64_encode(key, NOISE_KEY, b64);
+	char *argv[] = { CONF_TOOL, "set", "API_KEY", "-", NULL };
+	int r = run_in(argv, b64, NULL, 0);
+	noise_wipe(b64, sizeof b64);
+	if (r != 0) return -1;
+	C.has_key = key != NULL;
+	if (key) memcpy(C.key, key, NOISE_KEY);
+	else noise_wipe(C.key, sizeof C.key);
+	set_txt();
 	return 0;
 }
+
+static const es_handlers_t HANDLERS = {
+	.device_info = h_device_info,
+	.list_entities = h_list,
+	.states = h_states,
+	.message = on_command,
+	.save_key = h_save_key,
+};
 
 /* ------------------------------------------------------------------ */
 
@@ -1329,72 +1526,58 @@ int main(int argc, char **argv)
 	signal(SIGINT, on_term);
 
 	load_identity();
-	if (!C.host[0]) {
-		lg(LOG_NOTICE, "no MQTT_HOST in " CONF_FILE ": Home Assistant link off");
-		return 0;
-	}
 	refresh_conf_state();
+	build_entities();
+	read_slow();
+	read_fast();
+	if (es_start(&HANDLERS, C.name, C.hex, C.has_key ? C.key : NULL) != 0) return 1;
+	mdns_start(C.name, MDNS_IF);
+	set_txt();
 
-	int wait_s = 5;
-	time_t next_sensors = 0, next_update = mono() + FIRST_CHECK, next_try = 0, next_talk = 0;
+	time_t now = mono(), next_tick = 0, next_slow = now + SENSOR_EVERY, next_fast = 0,
+	       next_update = now + FIRST_CHECK;
 	while (!stop) {
-		time_t now = mono();
-		if (sock < 0) {
-			if (now < next_try) { sleep(1); continue; }
-			if (mqtt_connect() < 0) {
-				next_try = now + wait_s;
-				if (wait_s < 60) wait_s *= 2;
-				continue;
-			}
-			wait_s = 5;
-			publish_all();
-			next_sensors = now + SENSOR_EVERY;
+		struct pollfd fds[ES_MAX_CLIENTS + 4];
+		int ne = es_poll_fds(fds, ES_MAX_CLIENTS + 1);
+		int nm_ = mdns_poll_fds(fds + ne, 1);
+		int nj = 0;
+		if (job_fd >= 0) { fds[ne + nm_] = (struct pollfd){ .fd = job_fd, .events = POLLIN }; nj = 1; }
+		/* A child may end at any time: check at least every 200 ms then. */
+		int pr = poll(fds, (nfds_t)(ne + nm_ + nj), job_pid ? 200 : 1000);
+		if (pr < 0 && errno != EINTR) break;
+		if (pr > 0) {
+			es_poll_handle(fds, ne);
+			mdns_poll_handle(fds + ne, nm_);
+			if (nj && fds[ne + nm_].revents) job_read();
 		}
-
-		struct pollfd pfd = { .fd = sock, .events = POLLIN };
-		int pr = poll(&pfd, 1, 1000);
-		if (pr > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR)) && mqtt_read() < 0) {
-			lg(LOG_WARNING, "E-mqtt: connection lost");
-			mqtt_close();
-			continue;
-		}
-
-		/* A finished update process: reap it (a good update reboots first). */
-		if (updating && waitpid(-1, NULL, WNOHANG) > 0) {
-			updating = 0;
-			publish_update();
-		}
+		job_check();
 
 		now = mono();
-		if (now >= next_sensors) {
-			next_sensors = now + SENSOR_EVERY;
-			publish_part("sensors", sensors_json, &last_sensors, 0);
-		}
-		if (now >= next_talk) {
-			next_talk = now + TALK_EVERY;
-			publish_talk(0);
-		}
-		if (now >= next_update) {
-			next_update = now + UPDATE_EVERY;
-			check_latest();
-			publish_update();
-		}
-		if (now - last_tx >= KEEPALIVE / 2) {
-			unsigned char ping[2] = { 0xC0, 0 };
-			if (send_all(ping, 2) < 0) { mqtt_close(); continue; }
-		}
-		if (now - last_rx > KEEPALIVE + KEEPALIVE / 2) {
-			lg(LOG_WARNING, "E-mqtt: the broker stopped answering");
-			mqtt_close();
+		if (now >= next_tick) {
+			next_tick = now + 1;
+			es_tick();
+			mdns_tick();
+			/* A finished update process (a good update reboots first). */
+			if (update_pid && waitpid(update_pid, NULL, WNOHANG) == update_pid) update_pid = 0;
+			/* The speaker, every second while it plays. */
+			int playing = mp_state == MP_PLAYING || mp_state == MP_ANNOUNCING || FA.speaking;
+			if (now >= next_fast || playing) {
+				next_fast = now + SOUND_EVERY;
+				read_fast();
+				speaker_watch();
+			}
+			if (now >= next_slow) {
+				next_slow = now + SENSOR_EVERY;
+				read_slow();
+			}
+			if (now >= next_update) {
+				next_update = now + UPDATE_EVERY;
+				check_latest();
+			}
+			push_states();
 		}
 	}
-	if (sock >= 0) {
-		char t[96];
-		snprintf(t, sizeof t, "%s/availability", C.base);
-		publish(t, "offline", 1);
-		unsigned char disc[2] = { 0xE0, 0 };
-		send_all(disc, 2);
-	}
-	mqtt_close();
+	mdns_stop();
+	es_stop();
 	return 0;
 }

@@ -66,7 +66,7 @@ SD_DONE=/etc/burbumara-sd.applied
 REBOOT=/sbin/reboot
 HOSTNAME_CMD=/bin/hostname
 # The settings Home Assistant may change with "set".
-SETTABLE=" STANDBY DAYNIGHT IR_LEDS IR_LEVEL STATUS_LED FLIP MAINS_HZ CODEC_CH0 DETECT_RES MIC MIC_VOL SPEAKER SPK_VOL IPV6 ROOT_PASS TEST_VERSIONS "
+SETTABLE=" STANDBY DAYNIGHT IR_LEDS IR_LEVEL STATUS_LED FLIP MAINS_HZ CODEC_CH0 DETECT_RES MIC MIC_VOL SPEAKER SPK_VOL IPV6 ROOT_PASS TEST_VERSIONS API_KEY "
 CHPASSWD=/usr/sbin/chpasswd
 IPV6_CONF=/proc/sys/net/ipv6/conf
 # The board's parts (HiSilicon: the camera's placa.conf); a setting for a part
@@ -89,6 +89,14 @@ save() {
 	[ -f "$SAVED" ] || { : >"$SAVED"; chmod 600 "$SAVED"; }
 	grep -v "^$1=" "$SAVED" >"$SAVED.tmp"
 	printf '%s=%s\n' "$1" "$2" >>"$SAVED.tmp"
+	mv "$SAVED.tmp" "$SAVED"
+	chmod 600 "$SAVED"
+}
+
+# Remove one setting from /etc/burbumara.conf.
+unsave() {
+	[ -f "$SAVED" ] || return 0
+	grep -v "^$1=" "$SAVED" >"$SAVED.tmp"
 	mv "$SAVED.tmp" "$SAVED"
 	chmod 600 "$SAVED"
 }
@@ -227,6 +235,17 @@ apply_key() {
 		o=$(onoff "$v"); [ -n "$o" ] || { bad "TEST_VERSIONS must be on or off"; return 1; }
 		save TEST_VERSIONS "$o"
 		log "test versions $o" ;;
+	API_KEY) # the ESPHome API's encryption key, base64 of 32 bytes: Home
+		# Assistant hands it over when it adds the camera; empty clears it
+		# (the camera then waits for a Home Assistant to give it one).
+		# Never logged. The agent picks a change up when it restarts.
+		if [ -z "$v" ]; then
+			unsave API_KEY; log "encryption key cleared"
+		else
+			echo "$v" | grep -qE '^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$' ||
+				{ bad "API_KEY must be the base64 of 32 bytes"; return 1; }
+			save API_KEY "$v"; log "encryption key set"
+		fi ;;
 	MQTT_HOST | MQTT_USER | MQTT_PASS) save "$k" "$v" ;;
 	MQTT_PORT)
 		echo "$v" | grep -qE '^[0-9]{1,5}$' || { bad "MQTT_PORT must be a number"; return 1; }
@@ -374,7 +393,7 @@ ipv6_apply() {
 
 # A copy for the SD card with every password replaced: the card is easy to lose.
 redacted() {
-	sed 's/^\([[:space:]]*[A-Z_]*PASS[[:space:]]*=\).*/\1(saved in the camera)/' "$1"
+	sed 's/^\([[:space:]]*[A-Z_]*\(PASS\|KEY\)[[:space:]]*=\).*/\1(saved in the camera)/' "$1"
 }
 
 early() {
