@@ -124,7 +124,8 @@ reads every key of its files with the spaces in and finds none.
 Without opening the camera: a USB **data** cable (the one in the box only carries power) and the Reset button. Held
 while the cable goes in, the SoC's boot ROM waits for a download over USB instead of booting the flash. The ROM is mask
 ROM, so this works whatever the flash holds and whatever Xiaomi firmware version the camera had. The tool is
-[hisiburn](https://github.com/martepato/openipc-hi3518ev300-burner) (MIT, Linux, libusb), at a fixed commit.
+[hisiburn](https://github.com/martepato/openipc-hi3518ev300-burner) (MIT, Linux, libusb), at a fixed commit, with the
+three patches in `herramientas/hisiburn/` that make it work with this camera.
 
 1. **Full copy first, twice.** The copy loads an "agent" U-Boot into RAM (its `tools/build-agent-uboot.sh`), which
    only reads: OpenIPC's released U-Boot writes a default environment to flash just by starting, so it is not used
@@ -263,7 +264,8 @@ bytes cambiados, o `scene_auto` lee todas las claves de sus ficheros con los esp
 Sin abrir la cámara: un cable USB **de datos** (el de la caja solo lleva corriente) y el botón Reset. Pulsado mientras
 se enchufa el cable, la ROM de arranque del chip espera una descarga por USB en vez de arrancar la flash. Es ROM de
 máscara, así que funciona tenga lo que tenga la flash y sea cual sea la versión de Xiaomi que llevaba la cámara. La
-herramienta es [hisiburn](https://github.com/martepato/openipc-hi3518ev300-burner) (MIT, Linux, libusb), en un commit fijo.
+herramienta es [hisiburn](https://github.com/martepato/openipc-hi3518ev300-burner) (MIT, Linux, libusb), en un commit fijo, con los
+tres parches de `herramientas/hisiburn/` que lo hacen funcionar con esta cámara.
 
 1. **Primero, la copia completa, dos veces.** La copia carga en RAM un U-Boot «agente» (su `tools/build-agent-uboot.sh`)
    que solo lee: el U-Boot publicado por OpenIPC escribe un entorno por defecto en la flash solo con arrancar, así que

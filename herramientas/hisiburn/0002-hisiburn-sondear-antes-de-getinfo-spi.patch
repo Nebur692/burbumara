@@ -1,0 +1,87 @@
+--- a/src/hisiburn/agent.py
++++ b/src/hisiburn/agent.py
+@@ -134,6 +134,8 @@
+ 
+     def __init__(self, pipe: BulkPipe):
+         self.pipe = pipe
++        # Whether `sf probe` has succeeded in this session; see get_info().
++        self.flash_probed = False
+ 
+     # --- framing helpers ---------------------------------------------------
+ 
+@@ -298,7 +300,17 @@
+     # --- convenience wrappers ---------------------------------------------
+ 
+     def get_info(self, topic: str) -> str:
+-        """Query the agent's ``getinfo`` extension (``version``, ``bootmode``, ``spi``)."""
++        """Query the agent's ``getinfo`` extension (``version``, ``bootmode``, ``spi``).
++
++        ``getinfo spi`` is only safe once the SPI flash has been probed. On a
++        U-Boot the boot ROM started over USB nothing has probed it yet, and
++        get_spiflash_info() then calls hifmc100_spi_nor_probe(NULL), which
++        stores through that NULL pointer: the agent faults and never replies,
++        and every later frame goes unanswered. ``sf probe`` first takes the
++        probed path, and is read-only.
++        """
++        if topic == "spi" and not self.flash_probed:
++            self.flash_probe()
+         return self.command(f"getinfo {topic}")
+ 
+     def memset(self, address: int, value: int, length: int) -> None:
+@@ -308,7 +320,9 @@
+         )
+ 
+     def flash_probe(self, bus: int = 0) -> str:
+-        return self.command(probe_command(bus))
++        output = self.command(probe_command(bus))
++        self.flash_probed = True
++        return output
+ 
+     def flash_erase(self, offset: int, length: int) -> str:
+         return self.command(
+--- a/tests/test_agent.py
++++ b/tests/test_agent.py
+@@ -198,3 +198,33 @@
+     assert flash_timeout_ms(int(5.44 * 1024 * 1024)) > 8_500 * 2
+     # A whole 16 MiB chip erase must not be capped by the floor.
+     assert flash_timeout_ms(16 * 1024 * 1024) > FLASH_TIMEOUT_FLOOR_MS
++
++
++def _commands(pipe):
++    return [frame[3:].decode() for frame in pipe.writes if frame[:1] == bytes((protocol.OP_CMD,))]
++
++
++def test_getinfo_spi_probes_the_flash_first(pipe):
++    # Regression: on a U-Boot the boot ROM started over USB nothing has probed
++    # the SPI flash, and a bare `getinfo spi` stores through a NULL pointer in
++    # hifmc100_spi_nor_probe(): the agent faults and never answers again.
++    pipe.queue_command_ok()  # sf probe 0
++    pipe.queue_command_ok('Block:64KB Chip:16MB*1 \r\n')
++    info = BurnAgent(pipe).get_info("spi")
++    assert _commands(pipe) == ["sf probe 0", "getinfo spi"]
++    assert "Chip:16MB" in info
++
++
++def test_getinfo_spi_does_not_probe_twice(pipe):
++    pipe.queue_command_ok()  # sf probe 0
++    pipe.queue_command_ok('Block:64KB Chip:16MB*1 \r\n')
++    agent = BurnAgent(pipe)
++    agent.flash_probe()
++    agent.get_info("spi")
++    assert _commands(pipe) == ["sf probe 0", "getinfo spi"]
++
++
++def test_other_getinfo_topics_do_not_probe(pipe):
++    pipe.queue_command_ok("version: U-Boot 2016.11\r\n")
++    BurnAgent(pipe).get_info("version")
++    assert _commands(pipe) == ["getinfo version"]
+--- a/tests/test_cli.py
++++ b/tests/test_cli.py
+@@ -395,6 +395,7 @@
+     bootrom.queue_timeout(2)  # boot ROM: no banner
+     bootrom.queue_ack(7)  # session open, then a header and tail per image
+     agent_pipe.be_an_agent()
++    agent_pipe.queue_command_ok()  # sf probe 0, which getinfo spi needs first
+     agent_pipe.queue_command_ok('Block:64KB Chip:16MB*1 \r\nName:"EN25QH128A"\r\n')
+     agent_pipe.queue_command_ok()  # run_restore's sf probe 0
+     for _ in range(4):  # 16 MiB in 4 MiB chunks

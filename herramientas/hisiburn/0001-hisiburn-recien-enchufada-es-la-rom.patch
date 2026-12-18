@@ -1,0 +1,28 @@
+diff --git a/src/hisiburn/cli.py b/src/hisiburn/cli.py
+index e90728d..1435898 100644
+--- a/src/hisiburn/cli.py
++++ b/src/hisiburn/cli.py
+@@ -109,6 +109,14 @@ def open_pipe(product_id: int | None, wait: float) -> BulkPipe:
+             f"Waiting up to {wait:.0f}s for the camera — plug it in now, holding reset..."
+         )
+         device = wait_for_device(product_id, timeout=wait)
++        # A camera that only now appeared was powered off a moment ago, and the
++        # burn agent lives in RAM: it is the boot ROM. Its download window is
++        # about three seconds, which asking for the agent's banner (two 800 ms
++        # reads and a SET_CONFIGURATION in between) used up on a Xiaomi
++        # MJSXJ02HL, so connect_agent skips the question.
++        pipe = BulkPipe(device)
++        pipe.just_plugged = True
++        return pipe
+     return BulkPipe(device)
+ 
+ 
+@@ -216,7 +224,7 @@ def connect_agent(
+     """
+     pipe = open_pipe(product_id, wait)
+     agent = BurnAgent(pipe)
+-    if agent.is_agent():
++    if not getattr(pipe, "just_plugged", False) and agent.is_agent():
+         return pipe, agent
+ 
+     if uboot is None:

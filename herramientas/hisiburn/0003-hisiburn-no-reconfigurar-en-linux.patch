@@ -1,0 +1,96 @@
+--- a/src/hisiburn/usbdev.py
++++ b/src/hisiburn/usbdev.py
+@@ -202,13 +202,7 @@
+             except (usb.core.USBError, NotImplementedError) as exc:
+                 log.debug("kernel driver detach skipped: %s", exc)
+ 
+-        try:
+-            self.device.set_configuration()
+-        except usb.core.USBError as exc:
+-            # Already configured is fine; anything else is a real failure.
+-            if exc.errno not in (16, None):  # EBUSY
+-                raise UsbError(f"could not configure device: {exc}") from exc
+-            log.debug("set_configuration skipped: %s", exc)
++        self._ensure_configured()
+ 
+         config = self.device.get_active_configuration()
+         interface = config[(0, 0)]
+@@ -250,6 +244,34 @@
+             self.ep_out.wMaxPacketSize,
+         )
+ 
++    def _ensure_configured(self) -> None:
++        """Send SET_CONFIGURATION only to a device that has no configuration."""
++        # Configure only a device that is not configured yet. On Linux the
++        # kernel has already configured it while enumerating, and libusb turns
++        # set_configuration() on the current configuration into a "lightweight
++        # reset" that sends SET_CONFIGURATION again. The burn agent answers
++        # every SET_CONFIGURATION by re-enabling both bulk endpoints and
++        # queueing another banner while the first one is still pending; its
++        # DWC3 controller is left in a state where the banner still arrives
++        # but the first command never gets a reply, and a few seconds later
++        # every transfer fails with EIO. macOS does not resend it.
++        if not self._configured():
++            try:
++                self.device.set_configuration()
++            except usb.core.USBError as exc:
++                # Already configured is fine; anything else is a real failure.
++                if exc.errno not in (16, None):  # EBUSY
++                    raise UsbError(f"could not configure device: {exc}") from exc
++                log.debug("set_configuration skipped: %s", exc)
++
++    def _configured(self) -> bool:
++        """Whether the device already has a configuration selected."""
++        try:
++            return self.device.get_active_configuration() is not None
++        except usb.core.USBError:
++            # pyusb raises when bConfigurationValue is 0 (unconfigured).
++            return False
++
+     @property
+     def max_packet_size(self) -> int:
+         return int(self.ep_out.wMaxPacketSize)
+--- a/tests/test_usbdev.py
++++ b/tests/test_usbdev.py
+@@ -86,3 +86,41 @@
+ def test_read_byte_takes_the_first_byte_of_a_padded_reply():
+     # The device sends strlen(s) + 1 bytes, so a bare ACK arrives as AA 00.
+     assert make_pipe().read_byte() == 0xAA
++
++
++class ConfigDevice:
++    """Just enough of a pyusb device for BulkPipe._ensure_configured()."""
++
++    def __init__(self, configured: bool):
++        self.configured = configured
++        self.set_configuration_calls = 0
++
++    def get_active_configuration(self):
++        if not self.configured:
++            raise usb.core.USBError("Configuration not set")
++        return object()
++
++    def set_configuration(self):
++        self.set_configuration_calls += 1
++        self.configured = True
++
++
++def _pipe_on(device) -> BulkPipe:
++    pipe = BulkPipe.__new__(BulkPipe)
++    pipe.device = device
++    return pipe
++
++
++def test_an_already_configured_device_gets_no_second_set_configuration():
++    # Regression: on Linux the kernel configures the device while enumerating,
++    # and libusb resends SET_CONFIGURATION for the current configuration. The
++    # burn agent re-enables its endpoints on it and stops answering commands.
++    device = ConfigDevice(configured=True)
++    _pipe_on(device)._ensure_configured()
++    assert device.set_configuration_calls == 0
++
++
++def test_an_unconfigured_device_is_configured():
++    device = ConfigDevice(configured=False)
++    _pipe_on(device)._ensure_configured()
++    assert device.set_configuration_calls == 1
