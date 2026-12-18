@@ -68,6 +68,9 @@ static int quick_ends, heard;
  * the "Ask" button while listening for the wake word, eight runs in three
  * seconds). Its events are dropped until its RUN_END, 3 s at most. */
 static int run_started, stale;
+/* The noise reduction level a run asked for: a new one takes effect at once
+ * on a run listening for the wake word (it is closed and opened again). */
+static int run_noise;
 static time_t stale_at;
 static char conv_id[64], answer[2048];
 static int pcm = -1;
@@ -172,12 +175,13 @@ static void start(int wake)
 	wake_run = wake;
 	again = 0;
 	answer[0] = 0;
+	run_noise = O->noise();
 	request(1, (wake ? R_USE_WAKE_WORD : 0) | R_USE_VAD);
 	set(V_STARTING);
 	run_at = since;
 	heard = 0;
 	run_started = 0;
-	O->log(LOG_INFO, "voz: %s", wake ? "listening for the wake word" : "listening");
+	O->log(LOG_INFO, "voz: %s (noise reduction %d)", wake ? "listening for the wake word" : "listening", run_noise);
 }
 
 /* Stop listening; the run may go on (an answer is coming) or end. */
@@ -214,6 +218,9 @@ void voz_changed(void)
 	if (!O->may_listen() && (st == V_STARTING || st == V_LISTENING)) end_run();
 	/* The wake word switch went off: a run that waits for it ends. */
 	if (!O->wake() && wake_run && (st == V_STARTING || st == V_LISTENING)) end_run();
+	/* Another noise reduction level: a run waiting for the wake word starts
+	 * again with it (one that is hearing a question finishes first). */
+	if (wake_run && O->noise() != run_noise && (st == V_STARTING || st == V_LISTENING)) end_run();
 	backoff_until = 0;
 }
 

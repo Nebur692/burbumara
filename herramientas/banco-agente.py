@@ -521,13 +521,17 @@ async def main():
     vn = ha.ents["voice_ns"]
     check("voice: noise reduction select, off by default", list(vn.options) == ["Off", "Low", "Medium", "High", "Very high"]
           and ha.st("voice_ns") == "Off" and noise_levels and noise_levels[-1] == 0)
+    # A new level reaches the run already listening for the wake word at once
+    # (18-12-2026: the rack kept its level-0 run until the next restart).
+    n0 = len(runs)
     ha.c.select_command(ha.key("voice_ns"), "High")
     await until(lambda: ha.st("voice_ns") == "High")
+    check("voice: High restarts the wake word run, level 3", await until(lambda: len(runs) > n0, 10) and noise_levels[-1] == 3
+          and runs[-1][1] == 3 and "VOICE_NS=3" in en.conf())
     await asyncio.sleep(5)
     n0 = len(runs)
     ha.c.button_command(ha.key("assist"))
-    check("voice: High asks Home Assistant for level 3", await until(lambda: len(runs) > n0, 10) and noise_levels[-1] == 3
-          and "VOICE_NS=3" in en.conf())
+    check("voice: a run from the button asks level 3 too", await until(lambda: len(runs) > n0, 10) and noise_levels[-1] == 3)
     ha.c.send_voice_assistant_event(ev.VOICE_ASSISTANT_RUN_END, {})
     # Right after boot prudynt's tap is not there yet: no run is asked for
     # until it is (on the rack, 18-12-2026: two runs failed first).
