@@ -22,12 +22,12 @@ sensor_ini() {
 	return 1
 }
 
-# The microphone's input and boost on the board (placa.conf: MIC_INPUT,
-# MIC_BOOST), for burbumara-imp's codec set-up; empty, the codec's own.
+# The microphone's input, boost and noise reduction on the board (placa.conf:
+# MIC_INPUT, MIC_BOOST, MIC_NR), for burbumara-imp; empty, the codec's own.
 mic_env() {
-	MIC_INPUT= MIC_BOOST=
+	MIC_INPUT= MIC_BOOST= MIC_NR=
 	[ -r /etc/burbumara/placa.conf ] && . /etc/burbumara/placa.conf
-	echo "BURBUMARA_MIC_INPUT=$MIC_INPUT BURBUMARA_MIC_BOOST=$MIC_BOOST"
+	echo "BURBUMARA_MIC_INPUT=$MIC_INPUT BURBUMARA_MIC_BOOST=$MIC_BOOST BURBUMARA_MIC_NR=$MIC_NR"
 }
 
 # By executable, never by a pid file: a stale pid file would let a second

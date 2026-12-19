@@ -631,8 +631,17 @@ int HI_MPI_AI_GetFrame(int d, int c, v4_aud_frm *f, v4_aud_efrm *e, int ms)
     return 0;
 }
 int HI_MPI_AI_ReleaseFrame(int d, int c, v4_aud_frm *f, v4_aud_efrm *e) { return 0; }
-int HI_MPI_AI_SetTalkVqeAttr(void) { return -1; }
-int HI_MPI_AI_EnableVqe(void) { return -1; }
+/* The talk VQE: what burbumara-imp asks for, as the SDK's 0x80-byte
+   AI_TALKVQE_CONFIG_S (mask, rate, frame; ANR intensity and threshold). */
+int HI_MPI_AI_SetTalkVqeAttr(int d, int c, int aod, int aoc, const unsigned char *cfg)
+{
+    say("VQE talk mask %#x rate %d frame %d anr %d/%d", *(const unsigned *)cfg,
+        *(const int *)(cfg + 4), *(const int *)(cfg + 8),
+        *(const short *)(cfg + 0x50), *(const short *)(cfg + 0x52));
+    return 0;
+}
+int HI_MPI_AI_EnableVqe(int d, int c) { say("VQE on"); return 0; }
+int HI_MPI_AI_DisableVqe(int d, int c) { say("VQE off"); return 0; }
 
 int HI_MPI_AO_SetPubAttr(int d, v4_aud_cnf *c)
 {
@@ -646,9 +655,10 @@ int HI_MPI_AO_Enable(int d)
     snprintf(path, sizeof(path), "%s/ao.raw", out_dir());
     ao_file = fopen(path, "ab");
     ao_on = 1;
+    say("AO open");
     return 0;
 }
-int HI_MPI_AO_Disable(int d) { if (ao_file) fclose(ao_file); ao_file = NULL; ao_on = 0; return 0; }
+int HI_MPI_AO_Disable(int d) { if (ao_file) fclose(ao_file); ao_file = NULL; ao_on = 0; say("AO closed"); return 0; }
 int HI_MPI_AO_EnableChn(int d, int c) { return ao_on ? 0 : -1; }
 int HI_MPI_AO_DisableChn(int d, int c) { return 0; }
 int HI_MPI_AO_SendFrame(int d, int c, const v4_aud_frm *f, int ms)

@@ -95,7 +95,7 @@ cp $OUT/prudynt.json $OUT/prudynt.rack.json
 
 cd $OUT
 export LD_LIBRARY_PATH=$LIB BURBUMARA_SENSOR_INI=$DATA/sensor.ini BANCO_DATA=$DATA BANCO_OUT=$OUT \
-	BURBUMARA_IMP_DEBUG=1 BURBUMARA_MIC_INPUT=in0 BURBUMARA_MIC_BOOST=1
+	BURBUMARA_IMP_DEBUG=1 BURBUMARA_MIC_INPUT=in0 BURBUMARA_MIC_BOOST=1 BURBUMARA_MIC_NR=hisi
 RTSP=rtsp://banco:banco@127.0.0.1:554
 
 # arranca <log>: prudynt with ./prudynt.json, as on the camera
@@ -128,6 +128,13 @@ relieve() {
 
 echo "== arranque (la configuración del rack)"
 arranca prudynt.log
+# the microphone's noise reduction as Xiaomi's firmware sets it (ANR only, its
+# own intensity and threshold), with the capture's rate and frame
+grep -q 'VQE talk mask 0x20 rate 16000 frame 640 anr 15/60' $LOG || fail "la reducción de ruido de HiSilicon no se configura como la de Xiaomi"
+grep -q 'VQE on' $LOG || fail "la reducción de ruido de HiSilicon no se enciende"
+# the speaker's device stays closed while nothing plays (running empty, it
+# clicks into the microphone every 20 ms)
+grep -q 'AO open' $LOG && fail "el altavoz se abre sin nada que sonar"
 for ch in ch0 ch1; do
 	timeout 20 ffprobe -v error -rtsp_transport tcp -show_entries stream=codec_name,width,height \
 		-of csv=p=0 "$RTSP/$ch" >$OUT/$ch.probe 2>&1
@@ -310,6 +317,10 @@ echo "altavoz: $((after - before)) bytes al AO"
 # 1 s at 16 kHz, 16 bits: 32000 bytes, give or take the last frame
 [ $((after - before)) -ge 28000 ] || fail "el altavoz no recibe el sonido"
 [ $((after - before)) -le 36000 ] || fail "el altavoz recibe más de lo enviado"
+[ "$(grep -c 'AO open' $LOG)" = 1 ] || fail "el altavoz no se abre una vez para el sonido"
+sleep 1
+# 1 s of tone, then 2 s with nothing: closed (and only then)
+grep -q 'AO closed' $LOG || fail "el altavoz no se cierra al acabar el sonido"
 
 echo "== conversación (vuelta de audio, como Frigate)"
 # one second of tone in G.711 u-law, sent the way go2rtc sends talk: ONVIF
@@ -343,7 +354,10 @@ echo "== privacidad con H.264"
 # the first stream (ch0) in H.264; awk, since busybox sed has no 0,/re/
 awk '!done && /"format": "H265"/ { sub(/H265/, "H264"); done = 1 } { print }' $OUT/prudynt.rack.json >$OUT/prudynt.json
 grep -q '"format": "H265"' $OUT/prudynt.json && fail "la segunda pasada no ha quedado toda en H.264"
+export BURBUMARA_MIC_NR=
 arranca prudynt-h264.log
+grep -q 'VQE' $LOG && fail "sin MIC_NR en la placa se enciende igual la reducción de ruido"
+export BURBUMARA_MIC_NR=hisi
 graba ch0 $OUT/antes264.mkv 2
 l=$(relieve $OUT/antes264.mkv)
 echo "antes de la privacidad: relieve ${l:-?}"

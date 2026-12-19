@@ -183,6 +183,13 @@ if [ -f "$CAPA/wireless-sdio" ]; then
 	[ "$(cat "$T/etc/wlandev")" = "$(sed -n 's/^WLANDEV=//p' "$CAPA/placa.conf")" ] || { echo "/etc/wlandev is not placa.conf's WLANDEV" >&2; exit 1; }
 	grep -qF "\"$(cat "$T/etc/wlandev")\"" "$T/etc/wireless/sdio" || { echo "/etc/wireless/sdio has no profile for $(cat "$T/etc/wlandev")" >&2; exit 1; }
 fi
+# the microphone's noise reduction: libupvqe.so dlopen()s its stages, so no
+# NEEDED shows they are missing; without them the camera says it on every start
+if [ "$(sed -n 's/^MIC_NR=//p' "$CAPA/placa.conf")" = hisi ]; then
+	for l in libupvqe.so libhive_common.so libhive_HPF.so libhive_ANR.so libhive_AGC.so; do
+		[ -e "$T/usr/lib/$l" ] || { echo "MIC_NR=hisi and no $l on the image" >&2; exit 1; }
+	done
+fi
 # the sensor profiles the streamer picks from (S95prudynt: /etc/sensors/<sensor>*.ini)
 for s in $(sed 's/#.*//' "$CAPA/sensores" 2>/dev/null); do
 	ls "$T/etc/sensors/$s"*.ini >/dev/null 2>&1 || { echo "no /etc/sensors/$s*.ini on the image" >&2; exit 1; }

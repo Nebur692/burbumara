@@ -4,7 +4,7 @@
 #
 ################################################################################
 
-BURBUMARA_VERSION = 0.2.4
+BURBUMARA_VERSION = 0.2.5
 BURBUMARA_SITE_METHOD = local
 BURBUMARA_LICENSE = GPL-2.0
 # Where the firmware looks for its updates.
@@ -151,8 +151,25 @@ define BURBUMARA_REMOVE_UNUSED
 	grep -q 'S98recorder ] || return 0' $$f || \
 		sed -i '/^resume_recorder() {$$/a\	[ -x /etc/init.d/S98recorder ] || return 0' $$f
 endef
+# The camera never speaks on its own: Thingino says its name through the speaker
+# on the first start after it is flashed (S97sysupgrade), at any hour. The mark
+# that the install is complete stays; only the voice goes. S97sysupgrade comes
+# from Thingino's rootfs overlay, copied after the finalize hooks have run (and
+# with its sound's extension still a placeholder then): so this is a rootfs
+# pre-command hook, on the finished copy the image is made from, as Thingino's
+# own thingino-sounds does for that placeholder. A missing script fails the
+# build: a hook that finds nothing to do must not pass in silence.
+define BURBUMARA_NO_VOICE
+	f=$(TARGET_DIR)/etc/init.d/S97sysupgrade; \
+	[ -e $$f ] || { echo "burbumara: no S97sysupgrade in the image"; exit 1; }; \
+	sed -i 's/^\([[:space:]]*\)play \/usr\/share\/sounds\/thingino\.[^[:space:]]*$$/\1: # BurbuMara: no voice/' $$f; \
+	! grep -q 'play ' $$f || { echo "burbumara: S97sysupgrade still plays a sound"; exit 1; }; \
+	sh -n $$f || { echo "burbumara: S97sysupgrade broken"; exit 1; }
+	rm -f $(TARGET_DIR)/usr/share/sounds/thingino.*
+endef
 ifeq ($(BR2_PACKAGE_BURBUMARA)$(BURBUMARA_PLATFORM),ythingino)
 TARGET_FINALIZE_HOOKS += BURBUMARA_REMOVE_ONVIF BURBUMARA_REMOVE_UNUSED BURBUMARA_STANDBY_GUARD
+ROOTFS_PRE_CMD_HOOKS += BURBUMARA_NO_VOICE
 endif
 
 $(eval $(generic-package))

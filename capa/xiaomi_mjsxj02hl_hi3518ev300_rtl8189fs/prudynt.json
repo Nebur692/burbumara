@@ -18,7 +18,9 @@
     "mjpeg_enabled": false
   },
   "image": {
-    "anti_flicker": 0
+    "anti_flicker": 0,
+    "vflip": true,
+    "hflip": true
   },
   "motion": {
     "enabled": false

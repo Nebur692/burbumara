@@ -266,5 +266,21 @@ check "oi: codec restarts S95prudynt"    '[ "$(rc CODEC_CH0 h264)" = 0 ] && grep
 check "oi: standby stops video and board" '[ "$(rc STANDBY ON)" = 0 ] && grep -q "^S95prudynt stop$" "$R/calls" && grep -q "^S96burbumara-placa stop$" "$R/calls" && grep -q "^burbumara-daynight ir off$" "$R/calls"'
 : >"$R/calls"
 check "oi: standby off starts both"      '[ "$(rc STANDBY OFF)" = 0 ] && grep -q "^S96burbumara-placa start$" "$R/calls" && grep -q "^S95prudynt start$" "$R/calls" && ! grep -q "S31prudynt\|S10daynightd" "$R/calls"'
+# 16. A board whose sensor is mounted upside down (the MJSXJ02HL, its real capa
+# files): FLIP is counted from the camera standing upright, so off is the flipped
+# sensor. A camera that had FLIP on before (the sensor flipped, upright picture)
+# keeps its picture and now reads FLIP off.
+mkroot ud openipc; R=$BASE/ud
+CAPA_UD=$REPO/capa/xiaomi_mjsxj02hl_hi3518ev300_rtl8189fs
+cp "$CAPA_UD/placa.conf" "$R/etc/burbumara/placa.conf"; cp "$CAPA_UD/prudynt.json" "$R/etc/prudynt.json"
+check "ud: fresh camera reads FLIP off"     '[ "$(st FLIP)" = off ] && [ "$(j "$R/etc/prudynt.json" image.vflip)" = true ]'
+: >"$R/calls"
+check "ud: FLIP on unflips the sensor"      '[ "$(rc FLIP on)" = 0 ] && [ "$(st FLIP)" = on ] && [ "$(j "$R/etc/prudynt.user.json" image.vflip)" = false ] && [ "$(j "$R/etc/prudynt.user.json" image.hflip)" = false ]'
+check "ud: live change sends the sensor's"  'grep -q "^prudyntctl json {\"image\":{\"vflip\":false,\"hflip\":false}}$" "$R/calls"'
+check "ud: FLIP off flips it back"          '[ "$(rc FLIP off)" = 0 ] && [ "$(st FLIP)" = off ] && [ "$(j "$R/etc/prudynt.user.json" image.vflip)" = true ]'
+"$JCT" "$R/etc/prudynt.user.json" set image.vflip true >/dev/null; "$JCT" "$R/etc/prudynt.user.json" set image.hflip true >/dev/null
+check "ud: old FLIP on keeps its picture"   '[ "$(st FLIP)" = off ] && [ "$(j "$R/etc/prudynt.user.json" image.vflip)" = true ]'
+mkroot un openipc; R=$BASE/un
+check "un: other boards unchanged"          '[ "$(st FLIP)" = off ] && [ "$(rc FLIP on)" = 0 ] && [ "$(j "$R/etc/prudynt.user.json" image.vflip)" = true ] && [ "$(st FLIP)" = on ]'
 echo "---"; [ $fails = 0 ] && echo "ALL OK" || echo "$fails FAILED"
 [ $fails = 0 ]

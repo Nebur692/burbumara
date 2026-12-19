@@ -4,10 +4,19 @@
  * or decoder prudynt registers).
  *
  * Volume follows Ingenic's scale (60 = unchanged, 0.5 dB a step) and is
- * applied to the samples. The echo canceller, noise suppression, AGC and
- * high-pass filter of the HiSilicon VQE are not wired yet: those calls fail,
- * which prudynt logs and carries on without.
+ * applied to the samples. Ingenic's echo canceller, noise suppression, AGC
+ * and high-pass filter calls fail, which prudynt logs and carries on without;
+ * the board's own noise reduction is HiSilicon's, set up with the device
+ * (hisi.c, MIC_NR).
+ *
+ * The speaker's device runs only while there is something to play, as in
+ * Xiaomi's firmware: opened by the first frame, closed (its buffer cleared)
+ * once nothing has come for AO_IDLE_MS. Left running empty, its DMA puts a
+ * click into the microphone every 20 ms (measured on the MJSXJ02HL, 19-12-2026:
+ * +16 dB in every frame of the capture, gone with the device closed).
  */
+#include <pthread.h>
+#include <time.h>
 #include <errno.h>
 #include <math.h>
 #include <stdlib.h>
@@ -254,13 +263,53 @@ int IMP_AO_DisableHpf(void) { return 0; }
 
 /* ---------------- AO ---------------- */
 
+/* More than the device's queue (30 frames of 20 ms) can still hold. */
+#define AO_IDLE_MS 2000
+
 static struct {
     pthread_mutex_t lock;
     IMPAudioIOAttr attr;
     int has_attr, on, chn_on, vol_q12, vol, gain, mute;
+    int hw;              /* the device is open (only while playing) */
+    long long last;      /* when the last frame went to it, monotonic ms */
     int16_t *acc;  /* samples waiting for a whole hardware frame */
     int fill;
 } ao = { .lock = PTHREAD_MUTEX_INITIALIZER, .vol_q12 = 4096, .vol = 60 };
+
+static long long mono_ms(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+/* One frame to the device, opening it first if it is closed. Under ao.lock. */
+static int ao_play(const int16_t *pcm, int block)
+{
+    if (!ao.hw) {
+        if (bm_hw_ao_open(ao.attr.samplerate, ao.attr.numPerFrm)) return -1;
+        ao.hw = 1;
+    }
+    ao.last = mono_ms();
+    return bm_hw_ao_write(pcm, ao.attr.numPerFrm, block);
+}
+
+/* Close the device once it has played everything and nothing new came. */
+static void *ao_idle_loop(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        usleep(200 * 1000);
+        pthread_mutex_lock(&ao.lock);
+        if (ao.hw && mono_ms() - ao.last >= AO_IDLE_MS) {
+            bm_hw_ao_flush();
+            bm_hw_ao_close();
+            ao.hw = 0;
+        }
+        pthread_mutex_unlock(&ao.lock);
+    }
+    return NULL;
+}
 
 int IMP_AO_SetPubAttr(int dev, IMPAudioIOAttr *attr)
 {
@@ -281,13 +330,20 @@ int IMP_AO_GetPubAttr(int dev, IMPAudioIOAttr *attr)
     return 0;
 }
 
+/* The device itself opens with the first frame (ao_play). */
 int IMP_AO_Enable(int dev)
 {
+    static int idle_started;
     if (!DEV_OK(dev) || !ao.has_attr) return -1;
     if (ao.on) return 0;
     if (bm_hw_open()) return -1;
     if (!ao.acc && !(ao.acc = malloc(MAX_SAMPLES * 2))) return -1;
-    if (bm_hw_ao_open(ao.attr.samplerate, ao.attr.numPerFrm)) return -1;
+    if (!idle_started) {
+        pthread_t t;
+        if (pthread_create(&t, NULL, ao_idle_loop, NULL)) return -1;
+        pthread_detach(t);
+        idle_started = 1;
+    }
     ao.on = 1;
     ao.fill = 0;
     return 0;
@@ -297,8 +353,8 @@ int IMP_AO_Disable(int dev)
 {
     if (!DEV_OK(dev)) return -1;
     pthread_mutex_lock(&ao.lock);
-    if (ao.on) bm_hw_ao_close();
-    ao.on = ao.chn_on = ao.fill = 0;
+    if (ao.hw) bm_hw_ao_close();
+    ao.on = ao.chn_on = ao.fill = ao.hw = 0;
     pthread_mutex_unlock(&ao.lock);
     return 0;
 }
@@ -334,7 +390,7 @@ int IMP_AO_SendFrame(int dev, int chn, IMPAudioFrame *data, IMPBlock block)
         if (ao.fill == per) {
             if (ao.mute) memset(ao.acc, 0, per * 2);
             else apply_gain(ao.acc, per, ao.vol_q12);
-            ret = bm_hw_ao_write(ao.acc, per, block == BLOCK);
+            ret = ao_play(ao.acc, block == BLOCK);
             ao.fill = 0;
         }
     }
@@ -347,7 +403,7 @@ int IMP_AO_ClearChnBuf(int dev, int chn)
     if (!DEV_OK(dev) || chn != 0) return -1;
     pthread_mutex_lock(&ao.lock);
     ao.fill = 0;
-    int ret = ao.on ? bm_hw_ao_flush() : 0;
+    int ret = ao.hw ? bm_hw_ao_flush() : 0;
     pthread_mutex_unlock(&ao.lock);
     return ret ? -1 : 0;
 }
@@ -362,7 +418,7 @@ int IMP_AO_FlushChnBuf(int dev, int chn)
     if (ao.fill) {
         memset(ao.acc + ao.fill, 0, (ao.attr.numPerFrm - ao.fill) * 2);
         apply_gain(ao.acc, ao.fill, ao.mute ? 0 : ao.vol_q12);
-        ret = bm_hw_ao_write(ao.acc, ao.attr.numPerFrm, 1);
+        ret = ao_play(ao.acc, 1);
         ao.fill = 0;
     }
     pthread_mutex_unlock(&ao.lock);

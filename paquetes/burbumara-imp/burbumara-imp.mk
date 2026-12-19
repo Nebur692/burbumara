@@ -50,9 +50,19 @@ define BURBUMARA_IMP_INSTALL_STAGING_CMDS
 		$(INSTALL) -D -m 0755 $(@D)/out/lib$(l).so $(STAGING_DIR)/usr/lib/lib$(l).so)
 endef
 
+# HiSilicon's voice engine stages (libupvqe.so dlopen()s one per stage when the
+# microphone's noise reduction is switched on, placa.conf MIC_NR=hisi): the
+# talk engine's high-pass, noise reduction and gain control, with their common
+# part. OpenIPC ships them in its SDK package but installs them only in its
+# ultimate images; they are copied from there at build time, never kept here.
+BURBUMARA_IMP_VQE_DIR = $(BR2_EXTERNAL_GENERAL_PATH)/package/hisilicon-osdrv-hi3516ev200/files/lib
+BURBUMARA_IMP_VQE_LIBS = libhive_common.so libhive_HPF.so libhive_ANR.so libhive_AGC.so
+
 define BURBUMARA_IMP_INSTALL_TARGET_CMDS
 	$(foreach l,$(BURBUMARA_IMP_LIBS),
 		$(INSTALL) -D -m 0755 $(@D)/out/lib$(l).so $(TARGET_DIR)/usr/lib/lib$(l).so)
+	$(foreach l,$(BURBUMARA_IMP_VQE_LIBS),
+		$(INSTALL) -D -m 0644 $(BURBUMARA_IMP_VQE_DIR)/$(l) $(TARGET_DIR)/usr/lib/$(l))
 endef
 
 $(eval $(generic-package))

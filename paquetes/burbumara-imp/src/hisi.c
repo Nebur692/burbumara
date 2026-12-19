@@ -59,6 +59,9 @@ static struct {
     int (*ao_volume)(int dev, int db);
     int (*ao_mute)(int dev, int mute, void *fade);
     int (*ao_clear)(int dev, int chn);
+    int (*ai_talk_vqe)(int dev, int chn, int aodev, int aochn, const void *cfg);
+    int (*ai_vqe_on)(int dev, int chn);
+    int (*ai_vqe_off)(int dev, int chn);
     int (*isp_get_csc)(int pipe, void *attr);
     int (*isp_set_csc)(int pipe, void *attr);
     int (*isp_query_exp)(int pipe, void *info);
@@ -94,6 +97,9 @@ int bm_hw_open(void)
     MPI_SYM(ao_volume, mpi, "HI_MPI_AO_SetVolume");
     MPI_SYM(ao_mute, mpi, "HI_MPI_AO_SetMute");
     MPI_SYM(ao_clear, mpi, "HI_MPI_AO_ClearChnBuf");
+    MPI_SYM(ai_talk_vqe, mpi, "HI_MPI_AI_SetTalkVqeAttr");
+    MPI_SYM(ai_vqe_on, mpi, "HI_MPI_AI_EnableVqe");
+    MPI_SYM(ai_vqe_off, mpi, "HI_MPI_AI_DisableVqe");
     MPI_SYM(isp_get_csc, v4_isp.handle, "HI_MPI_ISP_GetCSCAttr");
     MPI_SYM(isp_set_csc, v4_isp.handle, "HI_MPI_ISP_SetCSCAttr");
     /* the exposure and white balance queries live in the AE and AWB
@@ -826,7 +832,47 @@ int bm_hw_ai_gain(double db)
     return r ? -1 : 0;
 }
 
-static int ai_on, ao_on, ai_frame, ao_frame;
+static int ai_on, ao_on, ai_frame, ao_frame, ai_vqe;
+
+/* HiSilicon's noise reduction on the microphone (the talk VQE's ANR stage, in
+   libupvqe.so, which dlopen()s libhive_ANR.so and the rest: the image must
+   carry them). Xiaomi's firmware for the MJSXJ02HL runs exactly this on every
+   start (read from its liblocalsdk.so, sdkaudio_get_vqe_config_inner): only
+   the ANR stage on, in its own default tuning, with an 80 Hz high-pass and an
+   AGC configured but left off. AI_TALKVQE_CONFIG_S of the Hi3516EV200 SDK,
+   0x80 bytes: open mask, work rate, frame, work state, then HPF (0x10), AEC
+   (0x18), ANR (0x4c), AGC (0x5c), EQ (0x6c). Xiaomi leaves the rate and the
+   frame at 0; here they are the capture's own. The board asks for it in
+   placa.conf (MIC_NR=hisi; S95prudynt passes BURBUMARA_MIC_NR). */
+#define BM_TALKVQE_ANR 0x20
+static void ai_vqe_start(int rate, int samples)
+{
+    const char *nr = getenv("BURBUMARA_MIC_NR");
+    if (!nr || strcmp(nr, "hisi")) return;
+    if (!mx.ai_talk_vqe || !mx.ai_vqe_on) {
+        BM_LOG("MIC_NR=hisi: this libmpi has no talk VQE");
+        return;
+    }
+    unsigned char c[0x80];
+    memset(c, 0, sizeof(c));
+    *(uint32_t *)(c + 0x00) = BM_TALKVQE_ANR;
+    *(int32_t *)(c + 0x04) = rate;
+    *(int32_t *)(c + 0x08) = samples;
+    *(int32_t *)(c + 0x10) = 1;    /* HPF: user mode */
+    *(int32_t *)(c + 0x14) = 80;   /* HPF: 80 Hz */
+    *(int16_t *)(c + 0x50) = 15;   /* ANR: intensity (Xiaomi's) */
+    *(int16_t *)(c + 0x52) = 60;   /* ANR: noise threshold, dB (Xiaomi's) */
+    *(int32_t *)(c + 0x5c) = 1;    /* AGC: user mode (off: not in the mask) */
+    c[0x60] = (unsigned char)-12;  /* AGC: target level, dB */
+    c[0x61] = (unsigned char)-50;  /* AGC: noise floor, dB */
+    c[0x62] = 1;                   /* AGC: max gain */
+    c[0x63] = 1;                   /* AGC: adjust speed */
+    int r = mx.ai_talk_vqe(0, 0, 0, 0, c);
+    if (!r) r = mx.ai_vqe_on(0, 0);
+    if (r) { BM_LOG("microphone noise reduction (HiSilicon ANR): %#x, left off", r); return; }
+    ai_vqe = 1;
+    BM_LOG("microphone noise reduction: HiSilicon ANR on (%d Hz, %d samples)", rate, samples);
+}
 
 static void aio_cfg(v4_aud_cnf *c, int rate, int samples)
 {
@@ -851,6 +897,7 @@ int bm_hw_ai_open(int rate, int samples)
     if (!ret) ret = v4_aud.fnEnableChannel(0, 0);
     if (ret) { BM_LOG("AI open (%d Hz): %#x", rate, ret); return -1; }
     acodec_open();
+    ai_vqe_start(rate, samples);
     ai_on = 1;
     ai_frame = samples;
     return 0;
@@ -859,6 +906,8 @@ int bm_hw_ai_open(int rate, int samples)
 int bm_hw_ai_close(void)
 {
     if (!ai_on) return 0;
+    if (ai_vqe && mx.ai_vqe_off) mx.ai_vqe_off(0, 0);
+    ai_vqe = 0;
     v4_aud.fnDisableChannel(0, 0);
     v4_aud.fnDisableDevice(0);
     ai_on = 0;

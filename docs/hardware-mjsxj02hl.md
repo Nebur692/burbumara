@@ -56,11 +56,13 @@ been checked yet.
 | Microphone (AI) and speaker (AO), volume and mute | done |
 | G.711 encode and decode | done (in software); decoding checked on the bench through two-way talk |
 | Two-way talk (ONVIF backchannel, as Frigate's go2rtc sends it) | done, with patch 0107 to prudynt: its first RTSP client counted as "nobody talking", and each 20 ms packet started a new call |
-| Mirror and flip, day/night picture (black and white), sensor frame rate | done |
+| Mirror and flip, day/night picture (black and white), sensor frame rate | done. The sensor is mounted upside down on this board (`SENSOR_UPSIDE_DOWN=1`): *Rotate 180°* counts from the camera standing upright |
 | Light reading for day/night | done: the exposure (time x gains) and the white balance gains written every second to `/run/burbumara/isp-m0` in the format of Ingenic's `/proc/jz/isp/isp-m0`, so Thingino's daynightd runs with the same BurbuMara patch as on the Thingino cameras (`paquetes/burbumara-placa`) |
 | Brightness, contrast, saturation, hue (ISP CSC) | written, to check on the camera |
 | High-pass filter and automatic gain | done, our own in prudynt (patch 0109), the same on both cameras: a 100 Hz fourth-order high-pass and a level control that lifts sound to about -25 dBFS and keeps the quiet under -56 dBFS |
-| Echo cancellation and noise reduction (VQE) | not yet: the camera runs without them |
+| Noise reduction (VQE) | done: HiSilicon's own (the talk engine's ANR), as Xiaomi's firmware sets it, read from its `liblocalsdk.so` (`MIC_NR=hisi`) |
+| Echo cancellation | not yet |
+| Speaker device only while playing | done: left running empty, its DMA puts a click into the microphone every 20 ms (measured 19-12-2026); it opens with the first sound and closes 2 s after the last, as Xiaomi's firmware does |
 | Burned-in text and privacy masks (OSD) | not drawn. prudynt's privacy mode still works on H.264 streams (it sends a flat grey frame it builds itself); with the main stream in H.265, as configured, prudynt refuses it and leaves the picture as it is, as on the Mi 2K |
 | Motion detection (IVS) | not yet: off in this camera's settings |
 | Other image tuning (exposure, white balance, sharpness, noise filters) | not yet: the sensor profile's values apply |
@@ -194,11 +196,13 @@ LED en su orden, la imagen a blanco y negro y vuelta). En la cámara de verdad a
 | Micrófono (AI) y altavoz (AO), volumen y silencio | hecho |
 | G.711 de ida y vuelta | hecho (por software); la decodificación, probada en el banco con la conversación |
 | Conversación (canal de vuelta ONVIF, como lo manda el go2rtc de Frigate) | hecho, con el parche 0107 a prudynt: su primer cliente RTSP contaba como «nadie habla» y cada paquete de 20 ms abría una llamada nueva |
-| Espejo y volteo, imagen de día/noche (blanco y negro), fotogramas del sensor | hecho |
+| Espejo y volteo, imagen de día/noche (blanco y negro), fotogramas del sensor | hecho. En esta placa el sensor va montado girado (`SENSOR_UPSIDE_DOWN=1`): *Girar 180°* cuenta desde la cámara derecha |
 | Lectura de luz para el día/noche | hecho: la exposición (tiempo × ganancias) y las ganancias del balance de blancos se escriben cada segundo en `/run/burbumara/isp-m0` con el formato del `/proc/jz/isp/isp-m0` de Ingenic, así el daynightd de Thingino funciona con el mismo parche de BurbuMara que en las cámaras Thingino (`paquetes/burbumara-placa`) |
 | Brillo, contraste, saturación, matiz (CSC del ISP) | escrito, falta comprobarlo en la cámara |
 | Paso alto y ganancia automática | hecho, propios en prudynt (parche 0109), iguales en las dos cámaras: un paso alto de cuarto orden a 100 Hz y un control de nivel que sube el sonido a unos -25 dBFS y deja el silencio por debajo de -56 dBFS |
-| Cancelación de eco y reducción de ruido (VQE) | aún no: la cámara funciona sin ellos |
+| Reducción de ruido (VQE) | hecha: la de HiSilicon (el ANR del motor de conversación), configurada como la del firmware de Xiaomi, leída de su `liblocalsdk.so` (`MIC_NR=hisi`) |
+| Cancelación de eco | aún no |
+| Altavoz solo mientras suena | hecho: abierto y vacío, su DMA mete un chasquido en el micro cada 20 ms (medido el 19-12-2026); se abre con el primer sonido y se cierra 2 s después del último, como en el firmware de Xiaomi |
 | Texto grabado y máscaras (OSD) | no se dibujan. La privacidad de prudynt funciona igual en las emisiones H.264 (manda un fotograma gris y plano que fabrica él); con la principal en H.265, como está configurada, prudynt la rechaza y deja la imagen como está, igual que en la Mi 2K |
 | Detección de movimiento (IVS) | aún no: apagada en los ajustes de esta cámara |
 | El resto del ajuste de imagen (exposición, balance de blancos, nitidez, filtros de ruido) | aún no: mandan los valores del perfil del sensor |

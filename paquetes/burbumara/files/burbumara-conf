@@ -177,6 +177,14 @@ wifi_mac_set() {
 }
 onoff() { case "$1" in on | ON | 1 | true) echo on ;; off | OFF | 0 | false) echo off ;; esac; }
 tf() { [ "$1" = on ] && echo true || echo false; }
+# flip_sensor <on|off>: the sensor's flip (true/false) for FLIP on or off. FLIP is
+# counted from the camera standing upright; on a board whose sensor is mounted
+# upside down (placa.conf SENSOR_UPSIDE_DOWN=1) upright is the flipped sensor.
+flip_sensor() {
+	if [ "$(val SENSOR_UPSIDE_DOWN "$PLACA_CONF" 2>/dev/null)" = 1 ]; then
+		[ "$1" = on ] && echo false || echo true
+	else tf "$1"; fi
+}
 has() { [ -n "$(val "$1" "$PLACA_CONF" 2>/dev/null)" ]; } # has <placa.conf key>
 vol() { # -30..120, prudynt's range
 	echo "$1" | grep -qE '^-?[0-9]{1,3}$' && [ "$1" -ge -30 ] && [ "$1" -le 120 ]
@@ -306,10 +314,11 @@ apply_key() {
 		save STATUS_LED "$o"
 		[ "$now" = 1 ] && "$LED_CMD" refresh >/dev/null 2>&1
 		log "status LED $o" ;;
-	FLIP) # upside-down mounting: rotate the picture 180 degrees
+	FLIP) # upside-down mounting: rotate the picture 180 degrees from the camera standing upright
 		o=$(onoff "$v"); [ -n "$o" ] || { bad "FLIP must be on or off"; return 1; }
-		json_user image.vflip "$(tf "$o")"; json_user image.hflip "$(tf "$o")"
-		[ "$now" = 1 ] && live "{\"image\":{\"vflip\":$(tf "$o"),\"hflip\":$(tf "$o")}}" ;;
+		p=$(flip_sensor "$o")
+		json_user image.vflip "$p"; json_user image.hflip "$p"
+		[ "$now" = 1 ] && live "{\"image\":{\"vflip\":$p,\"hflip\":$p}}" ;;
 	MAINS_HZ)
 		case "$v" in 50) n=1 ;; 60) n=2 ;; off | 0) n=0 ;; *) bad "MAINS_HZ must be 50, 60 or off"; return 1 ;; esac
 		json_user image.anti_flicker $n
@@ -372,7 +381,7 @@ state() {
 	if has LED_OK_PIN || has LED_FAIL_PIN; then
 		[ "$(val STATUS_LED "$SAVED" 2>/dev/null)" = on ] && echo STATUS_LED=on || echo STATUS_LED=off
 	fi
-	[ "$(eff image.vflip)" = true ] && echo FLIP=on || echo FLIP=off
+	[ "$(flip_sensor on)" = "$(eff image.vflip)" ] && echo FLIP=on || echo FLIP=off
 	case "$(eff image.anti_flicker)" in 1) echo MAINS_HZ=50 ;; 2) echo MAINS_HZ=60 ;; *) echo MAINS_HZ=off ;; esac
 	[ "$(eff stream0.format)" = H264 ] && echo CODEC_CH0=h264 || echo CODEC_CH0=h265
 	echo "DETECT_RES=$(eff stream1.width)x$(eff stream1.height)"
