@@ -28,6 +28,10 @@ typedef struct {
 	int (*may_listen)(void);
 	/* The "listen for the wake word" switch is on. */
 	int (*wake)(void);
+	/* The "wake sound" switch is on: a ding when the wake word is heard. */
+	int (*wake_sound)(void);
+	/* The pause after the wake word, in ms (0: none). */
+	int (*wake_pause)(void);
 	/* Home Assistant's noise suppression for the assistant's audio, 0-4. */
 	int (*noise)(void);
 	void (*log)(int prio, const char *fmt, ...) __attribute__((format(printf, 2, 3)));

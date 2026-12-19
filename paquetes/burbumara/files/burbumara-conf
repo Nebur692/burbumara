@@ -66,7 +66,7 @@ SD_DONE=/etc/burbumara-sd.applied
 REBOOT=/sbin/reboot
 HOSTNAME_CMD=/bin/hostname
 # The settings Home Assistant may change with "set".
-SETTABLE=" STANDBY DAYNIGHT IR_LEDS IR_LEVEL STATUS_LED FLIP MAINS_HZ CODEC_CH0 DETECT_RES MIC MIC_VOL SPEAKER SPK_VOL IPV6 ROOT_PASS TEST_VERSIONS API_KEY VOICE_WAKE VOICE_NS "
+SETTABLE=" STANDBY DAYNIGHT IR_LEDS IR_LEVEL STATUS_LED FLIP MAINS_HZ CODEC_CH0 DETECT_RES MIC MIC_VOL SPEAKER SPK_VOL IPV6 ROOT_PASS TEST_VERSIONS API_KEY VOICE_WAKE WAKE_SOUND WAKE_PAUSE VOICE_NS "
 CHPASSWD=/usr/sbin/chpasswd
 IPV6_CONF=/proc/sys/net/ipv6/conf
 # The board's parts (HiSilicon: the camera's placa.conf); a setting for a part
@@ -260,6 +260,17 @@ apply_key() {
 		o=$(onoff "$v"); [ -n "$o" ] || { bad "VOICE_WAKE must be on or off"; return 1; }
 		save VOICE_WAKE "$o"
 		log "wake word listening $o" ;;
+	WAKE_SOUND) # on: a short ding when the wake word is heard, so the
+		# person knows when to speak; off (default): no sound.
+		o=$(onoff "$v"); [ -n "$o" ] || { bad "WAKE_SOUND must be on or off"; return 1; }
+		save WAKE_SOUND "$o"
+		log "wake sound $o" ;;
+	WAKE_PAUSE) # ms of silence to Home Assistant after the wake word, so its
+		# tail or a breath does not start the request: 0 (default) to 2000.
+		echo "$v" | grep -qE '^[0-9]{1,4}$' && [ "$v" -le 2000 ] ||
+			{ bad "WAKE_PAUSE must be a number of ms from 0 to 2000"; return 1; }
+		save WAKE_PAUSE "$((v + 0))"
+		log "pause after the wake word $((v + 0)) ms" ;;
 	VOICE_NS) # Home Assistant's noise suppression on the assistant's audio,
 		# 0 (off, default) to 4: for a camera in a noisy place.
 		case "$v" in 0 | 1 | 2 | 3 | 4) save VOICE_NS "$v"; log "assistant noise reduction $v" ;;
@@ -392,6 +403,8 @@ state() {
 	[ "$(val IPV6 "$SAVED" 2>/dev/null)" = on ] && echo IPV6=on || echo IPV6=off
 	[ "$(val TEST_VERSIONS "$SAVED" 2>/dev/null)" = on ] && echo TEST_VERSIONS=on || echo TEST_VERSIONS=off
 	[ "$(val VOICE_WAKE "$SAVED" 2>/dev/null)" = on ] && echo VOICE_WAKE=on || echo VOICE_WAKE=off
+	[ "$(val WAKE_SOUND "$SAVED" 2>/dev/null)" = on ] && echo WAKE_SOUND=on || echo WAKE_SOUND=off
+	v=$(val WAKE_PAUSE "$SAVED" 2>/dev/null); echo "WAKE_PAUSE=${v:-0}"
 	v=$(val VOICE_NS "$SAVED" 2>/dev/null); echo "VOICE_NS=${v:-0}"
 }
 

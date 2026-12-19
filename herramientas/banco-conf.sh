@@ -119,6 +119,22 @@ run "$R" burbumara-conf set VOICE_NS 3
 check "voice ns: 3 kept"                 'grep -qx "VOICE_NS=3" "$R/etc/burbumara.conf"'
 : >"$R/out"; run "$R" burbumara-conf set VOICE_NS 5; run "$R" burbumara-conf set VOICE_NS alta
 check "voice ns: 5 and alta refused"     '[ "$(grep -c "E-ajuste" "$R/out")" = 2 ] && grep -qx "VOICE_NS=3" "$R/etc/burbumara.conf"'
+# The wake sound: off unless set, on or off only.
+check "wake sound: off by default"       'run "$R" burbumara-conf state; grep -qx "WAKE_SOUND=off" "$R/out"'
+run "$R" burbumara-conf set WAKE_SOUND on
+check "wake sound: on kept and shown"    'grep -qx "WAKE_SOUND=on" "$R/etc/burbumara.conf" && run "$R" burbumara-conf state && grep -qx "WAKE_SOUND=on" "$R/out"'
+: >"$R/out"; run "$R" burbumara-conf set WAKE_SOUND si
+check "wake sound: si refused"           'grep -q "E-ajuste" "$R/out" && grep -qx "WAKE_SOUND=on" "$R/etc/burbumara.conf"'
+run "$R" burbumara-conf set WAKE_SOUND off
+check "wake sound: off again"            'grep -qx "WAKE_SOUND=off" "$R/etc/burbumara.conf"'
+# The pause after the wake word: 0 to 2000 ms, 0 by default.
+check "wake pause: 0 by default"         'run "$R" burbumara-conf state; grep -qx "WAKE_PAUSE=0" "$R/out"'
+run "$R" burbumara-conf set WAKE_PAUSE 500
+check "wake pause: 500 kept and shown"   'grep -qx "WAKE_PAUSE=500" "$R/etc/burbumara.conf" && run "$R" burbumara-conf state && grep -qx "WAKE_PAUSE=500" "$R/out"'
+: >"$R/out"; run "$R" burbumara-conf set WAKE_PAUSE 2001; run "$R" burbumara-conf set WAKE_PAUSE -5; run "$R" burbumara-conf set WAKE_PAUSE 1.5
+check "wake pause: 2001, -5 and 1.5 refused" '[ "$(grep -c "E-ajuste" "$R/out")" = 3 ] && grep -qx "WAKE_PAUSE=500" "$R/etc/burbumara.conf"'
+run "$R" burbumara-conf set WAKE_PAUSE 0
+check "wake pause: back to 0"            'grep -qx "WAKE_PAUSE=0" "$R/etc/burbumara.conf"'
 
 # 7. The file is data, not code: a command in a value is never run.
 mkroot inject; R=$BASE/inject

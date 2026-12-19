@@ -24,7 +24,7 @@ discovers it and adds it with its ESPHome integration, handing it its encryption
 It brings a *Camera* switch (standby: no video, no infrared, no microphone; it holds after a power cut), day/night,
 infrared LEDs, 180° rotation, mains frequency, main codec, detection stream size, microphone, a sound level sensor, the
 speaker as a media player (text-to-speech, announcements, volume, mute) plus a chime, a *Speaking* sensor while it plays,
-an Assist satellite (talk to Home Assistant's voice assistant through the camera; its wake word behind a *Listen for the
+an Assist satellite (talk to Home Assistant's voice assistant through the camera; its wake word (with an optional ding) behind a *Listen for the
 wake word* switch, or an *Ask the assistant* button), restart, diagnostics (with a *microSD card* sensor), and a *Firmware*
 update entity, with a *Test versions* switch to also be offered the releases marked as a test. A camera that has them also
 gets the *Infrared brightness* (1-100 %) and the *Status LED*. Frigate keeps its RTSP streams, untouched.
@@ -64,7 +64,7 @@ interruptor *Cámara* (reposo: sin vídeo, sin infrarrojos y sin micrófono; agu
 infrarrojos, giro de 180°, frecuencia de la red, códec principal, tamaño de la emisión de detección, micrófono, un sensor de
 nivel de sonido, el altavoz como reproductor multimedia (texto a voz, avisos, volumen, silencio) y un timbre, un sensor
 *Hablando* mientras suena, un satélite de Assist (hablar con el asistente de voz de Home Assistant a través de la cámara; su
-palabra de activación tras un interruptor *Escuchar la palabra de activación*, o un botón *Preguntar al asistente*),
+palabra de activación, con un «ding» opcional, tras un interruptor *Escuchar la palabra de activación*, o un botón *Preguntar al asistente*),
 reinicio, diagnóstico (con un sensor *Tarjeta microSD*) y una entidad de actualización *Firmware*, con un interruptor
 *Versiones de prueba* para que también ofrezca las publicaciones marcadas como de prueba. Si la cámara las tiene, también
 aparecen la *Intensidad del infrarrojo* (1-100 %) y el *LED de estado*. Frigate conserva sus emisiones RTSP, sin cambios.

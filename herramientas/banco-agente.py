@@ -71,6 +71,7 @@ class Camera:
                 os.mkfifo(p)
             threading.Thread(target=self._pipe, args=(p,), daemon=True).start()
         threading.Thread(target=self._meter, daemon=True).start()
+        self.ding_echo = True                     # the microphone hears the wake sound
         threading.Thread(target=self._tap, daemon=True).start()
 
     def path(self, *p):
@@ -104,8 +105,14 @@ class Camera:
         if not os.path.exists(path):
             os.mkfifo(path)
         frame = b"\x10\x00\xf0\xff" * 160
+        loud = b"\x00\x40\x00\xc0" * 160            # the ding, as loud as on the altillo
+        dings, left = 0, 0
         fd = -1
         while True:
+            # Once the ding is asked for, the microphone hears it for 160 ms.
+            n = sum("ding.wav" in l for l in self.played())
+            if n > dings:
+                dings, left = n, (8 if self.ding_echo else 0)
             if fd < 0:
                 try:
                     fd = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
@@ -113,7 +120,8 @@ class Camera:
                     time.sleep(0.02)
                     continue
             try:
-                os.write(fd, frame)
+                os.write(fd, loud if left else frame)
+                left = max(0, left - 1)
             except BlockingIOError:
                 pass
             except OSError:
@@ -213,7 +221,7 @@ async def main():
         kinds[type(e).__name__] = kinds.get(type(e).__name__, 0) + 1
     # 14 settings less 2 this board lacks (IR level, status LED) and 2 the
     # media player stands for (speaker switch, speaker volume), and 16 more.
-    check(f"entities: 31 ({len(ha.ents)})", len(ha.ents) == 31)
+    check(f"entities: 33 ({len(ha.ents)})", len(ha.ents) == 33)
     check("entities: no IR level, no LED here", "ir_level" not in ha.ents and "status_led" not in ha.ents)
     check("entities: speaker is a media player", type(ha.ents["media_speaker"]).__name__ == "MediaPlayerInfo"
           and "speaker" not in ha.ents and "spk_vol" not in ha.ents and "play" not in ha.ents)
@@ -377,7 +385,7 @@ async def main():
     check("voice: satellite features", ha.info.voice_assistant_feature_flags == 61)
     cfg = await ha.c.get_voice_assistant_configuration(5)
     check("voice: no wake word on the camera itself", cfg.max_active_wake_words == 0 and not cfg.available_wake_words)
-    runs, audio, stops, run_times, noise_levels, finished = [], [], [], [], [], []
+    runs, audio, stops, run_times, noise_levels, finished, silent = [], [], [], [], [], [], []
     end_on_stop = False
 
     async def on_start(conversation_id, flags, audio_settings, wake_word_phrase):
@@ -388,6 +396,7 @@ async def main():
 
     async def on_audio(data, data2=b""):         # Home Assistant's handler takes a second channel
         audio.append(len(data))
+        silent.append((time.monotonic(), not any(data)))
 
     async def on_stop(abort):
         stops.append(abort)
@@ -559,6 +568,77 @@ async def main():
     await until(lambda: ha.st("voice_ns") == "Off")
     ha.c.switch_command(ha.key("wake_word"), False)
     await until(lambda: ha.st("wake_word") is False)
+    # The wake sound: off by default; on, a ding when the wake word is heard,
+    # and silence to Home Assistant until the microphone has heard it die away.
+    def mute_after(t, secs=2.0):
+        got = [z for (s, z) in silent if s > t]
+        zs = [s for (s, z) in silent if s > t and z]
+        return got, (zs[-1] - zs[0] if zs else 0.0)
+    ws = ha.ents["wake_sound"]
+    check("wake sound: a switch, off by default", ha.st("wake_sound") is False and ws.entity_category == 1)
+    await asyncio.sleep(5)
+    n0, d0 = len(runs), len([l for l in en.played() if "ding.wav" in l])
+    ha.c.button_command(ha.key("assist"))
+    await until(lambda: len(runs) > n0, 10)
+    t = time.monotonic()
+    ha.c.send_voice_assistant_event(ev.VOICE_ASSISTANT_WAKE_WORD_END, {})
+    await asyncio.sleep(2)
+    got, _ = mute_after(t)
+    check("wake sound off: no ding, the microphone goes on", len([l for l in en.played() if "ding.wav" in l]) == d0
+          and len(got) > 20 and not any(z for z in got))
+    ha.c.send_voice_assistant_event(ev.VOICE_ASSISTANT_RUN_END, {})
+    ha.c.switch_command(ha.key("wake_sound"), True)
+    check("wake sound: switch on", await until(lambda: ha.st("wake_sound") is True) and "WAKE_SOUND=on" in en.conf())
+    for echo, name in ((True, "heard"), (False, "never heard")):
+        en.ding_echo = echo
+        await asyncio.sleep(5)
+        n0 = len(runs)
+        ha.c.button_command(ha.key("assist"))
+        await until(lambda: len(runs) > n0, 10)
+        await asyncio.sleep(0.5)
+        t = time.monotonic()
+        ha.c.send_voice_assistant_event(ev.VOICE_ASSISTANT_WAKE_WORD_END, {})
+        await asyncio.sleep(2.5)
+        got, span = mute_after(t)
+        played = [l for l in en.played() if "ding.wav" in l]
+        first = next((i for i, (s, z) in enumerate(silent) if s > t and z), None)
+        back = first is not None and any(not z for (s, z) in silent[first:])
+        ok = (0.15 <= span <= 0.8) if echo else (0.6 <= span <= 1.3)
+        check(f"wake sound, {name}: the ding plays, silence {span:.2f} s, then the microphone", len(played) > d0
+              and played[-1] == f"PLAY path={en.path('ding.wav')}" and ok and back)
+        d0 = len(played)
+        ha.c.send_voice_assistant_event(ev.VOICE_ASSISTANT_RUN_END, {})
+        # The ding is heard playing and ends: the speaker is free again.
+        en.metrics = en.metrics.replace("speaker_active 0", "speaker_active 1")
+        await asyncio.sleep(1)
+        en.metrics = en.metrics.replace("speaker_active 1", "speaker_active 0")
+        await asyncio.sleep(3)
+    en.ding_echo = True
+    ha.c.switch_command(ha.key("wake_sound"), False)
+    await until(lambda: ha.st("wake_sound") is False)
+    # The pause after the wake word: a number in ms, 0 by default; set, that
+    # long of silence after the wake word, then the microphone, no ding.
+    wp = ha.ents["wake_pause"]
+    check("wake pause: a number 0-2000 ms in steps of 100, 0 by default", (wp.min_value, wp.max_value, wp.step) == (0, 2000, 100)
+          and wp.unit_of_measurement == "ms" and ha.st("wake_pause") == 0)
+    ha.c.number_command(ha.key("wake_pause"), 600)
+    check("wake pause: 600 kept", await until(lambda: ha.st("wake_pause") == 600) and "WAKE_PAUSE=600" in en.conf())
+    await asyncio.sleep(1)
+    n0, d0 = len(runs), len([l for l in en.played() if "ding.wav" in l])
+    ha.c.button_command(ha.key("assist"))
+    await until(lambda: len(runs) > n0, 10)
+    await asyncio.sleep(0.5)
+    t = time.monotonic()
+    ha.c.send_voice_assistant_event(ev.VOICE_ASSISTANT_WAKE_WORD_END, {})
+    await asyncio.sleep(2)
+    got, span = mute_after(t)
+    first = next((i for i, (s, z) in enumerate(silent) if s > t and z), None)
+    back = first is not None and any(not z for (s, z) in silent[first:])
+    check(f"wake pause 600 ms: silence {span:.2f} s, then the microphone, no ding", 0.4 <= span <= 0.8 and back
+          and len([l for l in en.played() if "ding.wav" in l]) == d0)
+    ha.c.send_voice_assistant_event(ev.VOICE_ASSISTANT_RUN_END, {})
+    ha.c.number_command(ha.key("wake_pause"), 0)
+    await until(lambda: ha.st("wake_pause") == 0)
     unsub()
 
     # 6. Logs: Home Assistant follows them.

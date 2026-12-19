@@ -89,6 +89,55 @@ static time_t now_s(void)
 
 static void set(enum vst s) { st = s; since = now_s(); }
 
+static long long now_ms(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* The wake sound: a short ding when Home Assistant hears the wake word, so
+ * the person knows when to speak (off by default: the lights may be the
+ * sign). The microphone hears the ding, loud; while it plays, Home Assistant
+ * gets silence instead, so the ding does not start its speech detection.
+ * When it plays depends on the speaker's queue, so the camera listens for
+ * it: silence until the ding has been heard and has died away, never longer
+ * than DING_MAX_MS, and no longer than DING_WAIT_MS if it is never heard. */
+#define DING_LOUD    1000        /* RMS of a 32 ms block, about -30 dBFS */
+#define DING_WAIT_MS 900
+#define DING_TAIL_MS 160
+#define DING_MAX_MS  1500
+static int ding;                 /* 1: waiting to hear it, 2: heard */
+static long long ding_t0, ding_loud;
+/* The pause after the wake word (set in Home Assistant, 0 by default):
+ * silence to Home Assistant for that long, so the end of the wake word or a
+ * breath does not open its speech detection, which then closes while the
+ * person waits to speak. */
+static long long pause_until;
+
+static void ding_mute(uint8_t *d, size_t n)
+{
+	long long t = now_ms();
+	if (t < pause_until) {
+		memset(d, 0, n);
+		if (!ding) return;
+	}
+	if (!ding) return;
+	double e = 0;
+	for (size_t i = 0; i + 1 < n; i += 2) {
+		int16_t v = (int16_t)(d[i] | d[i + 1] << 8);
+		e += (double)v * v;
+	}
+	int loud = n >= 2 && e / (n / 2) > (double)DING_LOUD * DING_LOUD;
+	if (loud) { ding = 2; ding_loud = t; }
+	if (t - ding_t0 > DING_MAX_MS || (ding == 1 && t - ding_t0 > DING_WAIT_MS) ||
+	    (ding == 2 && !loud && t - ding_loud >= DING_TAIL_MS)) {
+		ding = 0;
+		return;
+	}
+	memset(d, 0, n);
+}
+
 /* Copy a string, cut to fit on purpose (an id, a URL). */
 static void cp(char *d, size_t size, const char *s)
 {
@@ -190,7 +239,10 @@ static void start(int wake)
 /* Stop listening; the run may go on (an answer is coming) or end. */
 static void stop_mic(enum vst next)
 {
-	if (pcm >= 0 && ha && buf_n) send_audio(buf, buf_n, 0);
+	if (pcm >= 0 && ha && buf_n) {
+		ding_mute(buf, buf_n);
+		send_audio(buf, buf_n, 0);
+	}
 	mic_close();
 	set(next);
 }
@@ -206,6 +258,8 @@ static void end_run(void)
 		}
 	}
 	run_started = 0;
+	ding = 0;
+	pause_until = 0;
 	/* What played is cut short: a new run or announcement follows. */
 	finish_wait = announce = announce_conv = 0;
 	set(V_IDLE);
@@ -286,6 +340,11 @@ static void on_event(const uint8_t *d, size_t n)
 		heard = 1;
 		quick_ends = 0;
 		O->log(LOG_INFO, "voz: wake word heard");
+		pause_until = now_ms() + O->wake_pause();
+		if (O->wake_sound() && !O->busy() && O->play("ding", 0) == 0) {
+			ding = 1;
+			ding_t0 = now_ms();
+		}
 		break;
 	case EV_STT_VAD_END:
 	case EV_STT_END:
@@ -470,7 +529,10 @@ void voz_poll_handle(const struct pollfd *fds, int n)
 		if (r <= 0) break;
 		buf_n += (size_t)r;
 		if (buf_n == sizeof buf) {
-			if (st == V_LISTENING && ha) send_audio(buf, buf_n, 0);
+			if (st == V_LISTENING && ha) {
+				ding_mute(buf, buf_n);
+				send_audio(buf, buf_n, 0);
+			}
 			buf_n = 0;
 		}
 	}

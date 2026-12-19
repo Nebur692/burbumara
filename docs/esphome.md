@@ -22,7 +22,11 @@ protocol an ESPHome device speaks, so Home Assistant adds the camera with its ES
 Wake word: detected by Home Assistant (openWakeWord), on the audio the camera streams while it listens. The cameras' CPUs
 already carry the video. Listening for it is a switch, *Listen for the wake word*, off by default: it streams the
 microphone to Home Assistant all the time. Without it, the camera listens when asked: the *Ask the assistant* button, or
-an announcement that asks something (`assist_satellite.start_conversation`).
+an announcement that asks something (`assist_satellite.start_conversation`). A second switch, *Wake sound*, also off
+by default, plays a short ding when the wake word is heard, to know when to speak; while it plays Home Assistant gets
+silence, so the ding is not taken for the start of the request. *Pause after the wake word* (0-2000 ms, 0 by
+default) sends silence for that long after the wake word, so its tail or a breath does not open the speech detection,
+which would then close while the person waits to speak; Home Assistant then waits up to 15 s for the request.
 
 ### How it is built
 
@@ -82,7 +86,12 @@ integración de ESPHome.
 Palabra de activación: la detecta Home Assistant (openWakeWord), sobre el audio que la cámara le manda mientras escucha. Los
 procesadores de las cámaras ya van cargados con el vídeo. Escucharla es un interruptor, *Escuchar la palabra de activación*,
 apagado por defecto: manda el micrófono a Home Assistant todo el rato. Sin él, la cámara escucha cuando se le pide: el botón
-*Preguntar al asistente*, o un aviso que pregunta algo (`assist_satellite.start_conversation`).
+*Preguntar al asistente*, o un aviso que pregunta algo (`assist_satellite.start_conversation`). Un segundo interruptor,
+*Sonido de activación*, también apagado por defecto, toca un «ding» corto al oírse la palabra, para saber cuándo hablar;
+mientras suena, Home Assistant recibe silencio, así que el ding no se toma por el principio de la orden. *Pausa tras la
+palabra de activación* (0-2000 ms, 0 por defecto) manda silencio ese tiempo después de la palabra, para que su final o una
+respiración no abran la detección de voz, que luego se cerraría mientras la persona espera para hablar; después, Home
+Assistant espera la orden hasta 15 s.
 
 ### Cómo se construye
 

@@ -49,6 +49,7 @@ define BURBUMARA_INSTALL_COMMON
 	$(INSTALL) -D -m 0755 $(@D)/burbumara-agente $(TARGET_DIR)/usr/sbin/burbumara-agente
 	$(INSTALL) -D -m 0755 $(@D)/burbumara-firma $(TARGET_DIR)/usr/sbin/burbumara-firma
 	$(INSTALL) -D -m 0644 $(@D)/files/timbre.wav $(TARGET_DIR)/usr/share/burbumara/timbre.wav
+	$(INSTALL) -D -m 0644 $(@D)/files/ding.wav $(TARGET_DIR)/usr/share/burbumara/ding.wav
 	echo "$(BURBUMARA_VERSION)" >$(TARGET_DIR)/usr/share/burbumara/version
 	echo "$(BURBUMARA_REPO)" >$(TARGET_DIR)/usr/share/burbumara/repo
 	echo "$(BURBUMARA_PLATFORM)" >$(TARGET_DIR)/usr/share/burbumara/plataforma

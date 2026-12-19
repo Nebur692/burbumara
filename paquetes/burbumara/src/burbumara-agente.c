@@ -128,6 +128,9 @@
 #ifndef CHIME_FILE
 #define CHIME_FILE    "/usr/share/burbumara/timbre.wav"
 #endif
+#ifndef DING_FILE
+#define DING_FILE     "/usr/share/burbumara/ding.wav"    /* the wake sound, 150 ms */
+#endif
 #define SENSOR_EVERY  60            /* s: the diagnostics */
 #define SOUND_EVERY   5             /* s: the sound level and the speaker */
 /* Home Assistant's URLs for the speaker (its ffmpeg proxy, signed media
@@ -385,6 +388,8 @@ typedef struct {
 	const char *values[SEL_MAX];   /* select: what burbumara-conf takes   */
 	const char *lab_en[SEL_MAX], *lab_es[SEL_MAX];
 	int min, max;                  /* number; text: length */
+	int step;                      /* number: 0 = 1 */
+	const char *unit;              /* number */
 } ent_t;
 
 #define E(o, n_en, n_es, k, ic, kd) .obj = o, .en = n_en, .es = n_es, .key = k, .icon = ic, .kind = kd
@@ -419,6 +424,13 @@ static const ent_t ENTS[] = {
 	 * until wanted (it streams the microphone to Home Assistant). */
 	{ E("wake_word", "Listen for the wake word", "Escuchar la palabra de activación", "VOICE_WAKE",
 	    "mdi:account-voice", SWITCH) },
+	/* A ding when the wake word is heard: off until wanted (the lights may
+	 * already tell when to speak). */
+	{ E("wake_sound", "Wake sound", "Sonido de activación", "WAKE_SOUND", "mdi:bell-ring-outline", SWITCH) },
+	/* Silence to Home Assistant for a moment after the wake word, so its
+	 * tail or a breath does not start (and soon end) the request. */
+	{ E("wake_pause", "Pause after the wake word", "Pausa tras la palabra de activación", "WAKE_PAUSE",
+	    "mdi:timer-sand", NUMBER), .min = 0, .max = 2000, .step = 100, .unit = "ms" },
 	/* Home Assistant's noise suppression (speex) on what the assistant
 	 * hears, before the wake word and speech to text: for a camera in a
 	 * noisy place (fans). Frigate's audio is not touched. */
@@ -1018,8 +1030,8 @@ static int speaker_play(const char *what, int announce)
 		lg(LOG_INFO, "speaker: ignored, the camera is off");
 		return -1;
 	}
-	if (!strcmp(what, "chime")) {
-		snprintf(line, sizeof line, "PLAY path=%s\n", CHIME_FILE);
+	if (!strcmp(what, "chime") || !strcmp(what, "ding")) {
+		snprintf(line, sizeof line, "PLAY path=%s\n", what[0] == 'c' ? CHIME_FILE : DING_FILE);
 	} else {
 		if (!play_url_ok(what)) { lg(LOG_WARNING, "speaker: not an http(s) URL, ignored"); return -1; }
 		snprintf(line, sizeof line, "PLAY url=%s\n", what);
@@ -1176,8 +1188,10 @@ static unsigned list_msg(const xent_t *x, pb_t *m)
 		break;
 	case K_NUMBER:
 		pb_str(m, 5, x->icon);
-		pb_float(m, 6, (float)x->set->min); pb_float(m, 7, (float)x->set->max); pb_float(m, 8, 1.0f);
+		pb_float(m, 6, (float)x->set->min); pb_float(m, 7, (float)x->set->max);
+		pb_float(m, 8, x->set->step ? (float)x->set->step : 1.0f);
 		pb_uint(m, 10, (uint64_t)x->cat);
+		pb_str(m, 11, x->set->unit);
 		pb_uint(m, 12, 2);                               /* NUMBER_MODE_SLIDER */
 		break;
 	case K_TEXT:
@@ -1586,9 +1600,16 @@ static int noise_level(void)
 	return n < 0 ? 0 : n > 4 ? 4 : n;
 }
 static int wake_on(void) { return conf_on("VOICE_WAKE"); }
+static int wake_sound_on(void) { return conf_on("WAKE_SOUND"); }
+static int wake_pause_ms(void)
+{
+	char v[8];
+	int n = kv_get(conf_state, "WAKE_PAUSE", v, sizeof v) ? atoi(v) : 0;
+	return n < 0 ? 0 : n > 2000 ? 2000 : n;
+}
 static const voz_ops_t VOZ = {
 	.play = speaker_queue, .busy = speaker_busy, .may_listen = may_listen, .wake = wake_on,
-	.noise = noise_level, .log = lg,
+	.wake_sound = wake_sound_on, .wake_pause = wake_pause_ms, .noise = noise_level, .log = lg,
 };
 
 /* ------------------------------------------------------------------ */
