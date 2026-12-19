@@ -54,8 +54,11 @@ static es_conn_t *ha;                /* the client subscribed to the voice assis
 static enum vst st;
 static int wake_run;                 /* this run waits for the wake word */
 static int again;                    /* listen again after the answer (no wake word) */
-static int announce_wait;            /* an announcement plays: tell Home Assistant when done */
-static int announce_conv;            /* ... and then listen */
+/* What plays, a spoken answer or an announcement, ends with "finished" to
+ * Home Assistant: with a spoken answer its satellite stays "responding"
+ * until then (tts_response_finished), as with ESPHome's own satellites. */
+static int finish_wait;
+static int announce, announce_conv;  /* it is an announcement, and then listen */
 static time_t since, backoff_until, conv_at;
 /* A wake word run Home Assistant ends at once, with no wake word heard (its
  * wake word service restarting, seen 18-12-2026: eleven runs in two
@@ -203,6 +206,8 @@ static void end_run(void)
 		}
 	}
 	run_started = 0;
+	/* What played is cut short: a new run or announcement follows. */
+	finish_wait = announce = announce_conv = 0;
 	set(V_IDLE);
 }
 
@@ -248,6 +253,14 @@ static int event_data(const uint8_t *d, size_t n, const char *name, char *out, s
 		}
 	}
 	return found;
+}
+
+static void send_finished(void)
+{
+	pb_t m = {0};
+	pb_bool(&m, 1, 1);
+	if (ha) es_send(ha, ES_VA_ANNOUNCE_FINISHED, &m);
+	pb_free(&m);
 }
 
 static void on_event(const uint8_t *d, size_t n)
@@ -304,8 +317,12 @@ static void on_event(const uint8_t *d, size_t n)
 		}
 		if (st == V_STARTING || st == V_LISTENING) mic_close();
 		if (answer[0] && O->play(answer, 1) == 0) {
+			finish_wait = 1;
 			set(V_ANSWERING);
 		} else {
+			/* A spoken answer that cannot play is finished now: Home
+			 * Assistant would wait for it for ever. */
+			if (answer[0]) send_finished();
 			set(V_IDLE);
 		}
 		answer[0] = 0;
@@ -354,7 +371,8 @@ static void on_announce(const uint8_t *d, size_t n)
 	int ok = media[0] != 0;
 	if (pre[0]) O->play(pre, 1);
 	if (ok) ok = O->play(media, 1) == 0;
-	announce_wait = 1;
+	finish_wait = 1;
+	announce = 1;
 	announce_conv = ok && conv;
 	set(V_ANSWERING);
 	if (!ok) O->log(LOG_WARNING, "E-voz: the announcement could not be played");
@@ -480,14 +498,11 @@ void voz_tick(void)
 		break;
 	case V_ANSWERING:
 		if (O->busy()) break;
-		if (announce_wait) {
-			pb_t m = {0};
-			pb_bool(&m, 1, 1);
-			if (ha) es_send(ha, ES_VA_ANNOUNCE_FINISHED, &m);
-			pb_free(&m);
-			announce_wait = 0;
-			again = announce_conv;
-			announce_conv = 0;
+		if (finish_wait) {
+			send_finished();
+			finish_wait = 0;
+			if (announce) again = announce_conv;
+			announce = announce_conv = 0;
 		}
 		set(V_IDLE);
 		if (again) { again = 0; start(0); }

@@ -377,7 +377,7 @@ async def main():
     check("voice: satellite features", ha.info.voice_assistant_feature_flags == 61)
     cfg = await ha.c.get_voice_assistant_configuration(5)
     check("voice: no wake word on the camera itself", cfg.max_active_wake_words == 0 and not cfg.available_wake_words)
-    runs, audio, stops, run_times, noise_levels = [], [], [], [], []
+    runs, audio, stops, run_times, noise_levels, finished = [], [], [], [], [], []
     end_on_stop = False
 
     async def on_start(conversation_id, flags, audio_settings, wake_word_phrase):
@@ -396,7 +396,11 @@ async def main():
         if end_on_stop:
             ha.c.send_voice_assistant_event(VoiceAssistantEventType.VOICE_ASSISTANT_RUN_END, {})
 
-    unsub = ha.c.subscribe_voice_assistant(handle_start=on_start, handle_stop=on_stop, handle_audio=on_audio)
+    async def on_finished(msg):                  # "announce finished", also after a spoken answer
+        finished.append(msg.success)
+
+    unsub = ha.c.subscribe_voice_assistant(handle_start=on_start, handle_stop=on_stop, handle_audio=on_audio,
+                                           handle_announcement_finished=on_finished)
     await asyncio.sleep(0.5)
     check("voice: quiet until asked (wake word off)", not runs)
     ha.c.button_command(ha.key("assist"))
@@ -417,7 +421,10 @@ async def main():
     check("voice: the answer plays", await until(lambda: "PLAY url=http://ha.local/api/tts_proxy/hora.mp3" in en.played(), 5))
     en.metrics = en.metrics.replace("speaker_active 0", "speaker_active 1")
     await asyncio.sleep(1.5)
+    check("voice: the answer still plays, not finished yet", not finished)
     en.metrics = en.metrics.replace("speaker_active 1", "speaker_active 0")
+    # Home Assistant's satellite stays "responding" until this arrives.
+    check("voice: the answer has played, finished told", await until(lambda: finished == [True], 5))
     await asyncio.sleep(4)
     check("voice: no new run after a plain answer", len(runs) == 1)
     ha.c.button_command(ha.key("assist"))
@@ -428,7 +435,10 @@ async def main():
     ha.c.send_voice_assistant_event(ev.VOICE_ASSISTANT_RUN_END, {})
     check("voice: a question back is played", await until(lambda: "PLAY url=http://ha.local/api/tts_proxy/que.mp3" in en.played(), 5))
     check("voice: ... and it listens again", await until(lambda: len(runs) == 3, 30) and runs[-1][1] == 1)
+    check("voice: ... after telling the question back finished", len(finished) == 2)
     ha.c.send_voice_assistant_event(ev.VOICE_ASSISTANT_RUN_END, {})
+    await asyncio.sleep(1.5)
+    check("voice: a run with no spoken answer tells nothing", len(finished) == 2)
     # The wake word: Home Assistant listens; without an engine it says so.
     ha.c.switch_command(ha.key("wake_word"), True)
     check("voice: wake word switch on", await until(lambda: ha.st("wake_word") is True) and "VOICE_WAKE=on" in en.conf())
