@@ -321,19 +321,36 @@ diff -ruN a/files/daynightd.c b/files/daynightd.c
  static volatile sig_atomic_t g_terminate_flag = 0;
  static volatile sig_atomic_t g_reload_flag    = 0;
  static volatile sig_atomic_t g_force_day_flag  = 0;
-@@ -1049,6 +1052,33 @@
+@@ -1049,6 +1052,56 @@
      return 0;
  }
  
 +/* BurbuMara: the IR-off probe (burbu_luz.h). true: the scene is lit on its
-+ * own light, or it cannot be probed (the LEDs are not ours, or the light
-+ * tool failed: the day's trial still guards). false: still night, LEDs on. */
++ * own light, or it cannot be probed (no IR LED of ours could be switched
++ * off: the day's trial still guards). false: still night, LEDs on.
++ * The board's IR LEDs are 850 nm, 940 nm or both (the Mi Camera 2K's are
++ * 940 nm only): every one this daemon controls and the board defines goes
++ * off, and only those come back on. */
 +static bool burbu_probe_dawn(const luz_cfg_t *lc)
 +{
-+    if (!g_config.controls_ir850)
++    static const char *const led[2] = { "ir850", "ir940" };
++    const bool ctl[2] = { g_config.controls_ir850, g_config.controls_ir940 };
++    bool off[2] = { false, false };
++    char cmd[32];
++    int n = 0;
++    for (int i = 0; i < 2; i++) {
++        if (!ctl[i])
++            continue;
++        snprintf(cmd, sizeof(cmd), "light %s off", led[i]);
++        if (execute_command(cmd, NULL, 0) == 0) {
++            off[i] = true;
++            n++;
++        }
++    }
++    if (n == 0) {
++        log_message(LOG_WARNING, "IR-off probe: no IR LED could be switched off, not probed");
 +        return true;
-+    if (execute_command("light ir850 off", NULL, 0) != 0)
-+        return true;
++    }
 +    int prev = 0, run = 0, sig = 0;
 +    for (int i = 0; i < LUZ_PROBE_READS && !g_terminate_flag; i++) {
 +        usleep(LUZ_PROBE_WAIT_MS * 1000);
@@ -347,15 +364,21 @@ diff -ruN a/files/daynightd.c b/files/daynightd.c
 +    bool day = !g_terminate_flag && luz_probe_day(lc, sig);
 +    log_message(LOG_INFO, "IR-off probe: sig=%d thr_night=%d: %s",
 +                sig, lc->night_thr, day ? "daylight" : "still night");
-+    if (!day)
-+        execute_command("light ir850 on", NULL, 0);
++    if (!day) {
++        for (int i = 0; i < 2; i++) {
++            if (!off[i])
++                continue;
++            snprintf(cmd, sizeof(cmd), "light %s on", led[i]);
++            execute_command(cmd, NULL, 0);
++        }
++    }
 +    return day;
 +}
 +
  /* =========================================================================
   * State file writers
   * ========================================================================= */
-@@ -1260,6 +1290,7 @@
+@@ -1260,6 +1313,7 @@
  
      g_state.running = true;
      g_state.current_mode = MODE_UNKNOWN;
@@ -363,7 +386,7 @@ diff -ruN a/files/daynightd.c b/files/daynightd.c
  
      /* Apply initial mode (if configured) before first sensor read.
         This immediately sets up IRCUT/IR LEDs so the camera isn't in
-@@ -1275,6 +1306,7 @@
+@@ -1275,6 +1329,7 @@
          if (init_mode != MODE_UNKNOWN) {
              apply_mode(init_mode);
              g_state.current_mode = init_mode;
@@ -371,7 +394,7 @@ diff -ruN a/files/daynightd.c b/files/daynightd.c
              g_state.initial_mode_set = true;
              g_state.anti_flap_cooldown = 30 / 2;
              log_message(LOG_INFO, "Initial mode applied: %s (from config)",
-@@ -1314,6 +1346,7 @@
+@@ -1314,6 +1369,7 @@
              if (g_state.current_mode != MODE_DAY) {
                  apply_mode(MODE_DAY);
                  g_state.current_mode = MODE_DAY;
@@ -379,7 +402,7 @@ diff -ruN a/files/daynightd.c b/files/daynightd.c
                  g_state.night_count = 0;
                  g_state.day_count = 0;
                  g_state.anti_flap_cooldown = anti_flap_iterations / 2;
-@@ -1326,6 +1359,7 @@
+@@ -1326,6 +1382,7 @@
              if (g_state.current_mode != MODE_NIGHT) {
                  apply_mode(MODE_NIGHT);
                  g_state.current_mode = MODE_NIGHT;
@@ -387,7 +410,7 @@ diff -ruN a/files/daynightd.c b/files/daynightd.c
                  g_state.night_count = 0;
                  g_state.day_count = 0;
                  g_state.anti_flap_cooldown = anti_flap_iterations / 2;
-@@ -1387,6 +1421,7 @@
+@@ -1387,6 +1444,7 @@
                                  (held == MODE_DAY) ? "DAY" : "NIGHT");
                      apply_mode(held);
                      g_state.current_mode = held;
@@ -395,7 +418,7 @@ diff -ruN a/files/daynightd.c b/files/daynightd.c
                      gettimeofday(&g_state.last_transition, NULL);
                  }
                  /* The held mode stands in for the start-up detection. */
-@@ -1396,58 +1431,30 @@
+@@ -1396,58 +1454,30 @@
  
          /* --- Initial mode detection --- */
          if (!g_state.initial_mode_set) {
@@ -468,7 +491,7 @@ diff -ruN a/files/daynightd.c b/files/daynightd.c
              }
  
              strncpy(s.daynight_mode,
-@@ -1479,6 +1486,7 @@
+@@ -1479,6 +1509,7 @@
                  log_message(LOG_INFO, "Force mode from config: %s", g_config.force_mode);
                  apply_mode(forced);
                  g_state.current_mode = forced;
@@ -476,7 +499,7 @@ diff -ruN a/files/daynightd.c b/files/daynightd.c
                  g_state.night_count = 0;
                  g_state.day_count = 0;
                  g_state.anti_flap_cooldown = anti_flap_iterations / 2;
-@@ -1495,38 +1503,27 @@
+@@ -1495,38 +1526,27 @@
          }
          strncpy(last_force_mode, g_config.force_mode, sizeof(last_force_mode) - 1);
  
@@ -530,7 +553,7 @@ diff -ruN a/files/daynightd.c b/files/daynightd.c
                  timersub(&now, &g_state.last_transition, &diff);
                  if (diff.tv_sec < g_config.transition_delay_s) {
                      log_message(LOG_DEBUG, "Transition delay: %ld/%ds",
-@@ -1546,13 +1543,19 @@
+@@ -1546,13 +1566,19 @@
                      log_message(LOG_DEBUG, "Skip: anti-flap cooldown %d",
                                  g_state.anti_flap_cooldown);
                      g_state.anti_flap_cooldown--;
