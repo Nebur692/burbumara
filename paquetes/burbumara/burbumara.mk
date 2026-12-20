@@ -4,7 +4,7 @@
 #
 ################################################################################
 
-BURBUMARA_VERSION = 0.2.7
+BURBUMARA_VERSION = 0.2.8
 BURBUMARA_SITE_METHOD = local
 BURBUMARA_LICENSE = GPL-2.0
 # Where the firmware looks for its updates.
