@@ -19,13 +19,15 @@ define BURBUMARA_PLACA_EXTRACT_CMDS
 	cp $(BURBUMARA_PLACA_DL_DIR)/$(BURBUMARA_PLACA_SOURCE) $(@D)/files/
 endef
 
-# The patch's IR-off probe calls Thingino's "light ir850 off|on"; here the
-# LEDs are burbumara-daynight's. Exactly those two calls, or the build stops.
+# The patch's IR-off probe calls Thingino's "light ir850|ir940 off|on"; here
+# the LEDs are burbumara-daynight's: the 850 nm commands become its own and
+# the 940 nm ones empty (skipped). Exactly those four, or the build stops.
 define BURBUMARA_PLACA_LIGHT_TO_PLACA
-	[ "$$(grep -c -e '"light ir850 off"' -e '"light ir850 on"' $(@D)/files/daynightd.c)" = 2 ] || \
-		{ echo "burbumara-placa: daynightd does not call light ir850 twice"; exit 1; }
+	[ "$$(grep -o -e '"light ir850 off"' -e '"light ir850 on"' -e '"light ir940 off"' -e '"light ir940 on"' $(@D)/files/daynightd.c | wc -l)" = 4 ] || \
+		{ echo "burbumara-placa: daynightd does not call light ir850/ir940 off and on once each"; exit 1; }
 	sed -i -e 's/"light ir850 off"/"burbumara-daynight ir off"/' \
-		-e 's/"light ir850 on"/"burbumara-daynight ir on"/' $(@D)/files/daynightd.c
+		-e 's/"light ir850 on"/"burbumara-daynight ir on"/' \
+		-e 's/"light ir940 off"/""/' -e 's/"light ir940 on"/""/' $(@D)/files/daynightd.c
 	! grep -q '"light ' $(@D)/files/daynightd.c
 endef
 BURBUMARA_PLACA_POST_PATCH_HOOKS += BURBUMARA_PLACA_LIGHT_TO_PLACA
